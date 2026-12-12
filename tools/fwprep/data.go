@@ -31,6 +31,9 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	}
 	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
 		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches", "mobile/Media",
+		// The installer's inbox (guest/installer), and where the transfer screen puts files that
+		// iOS's own lists show.
+		"mobile/Media/iDroidInbox", "mobile/Media/iDroidOutbox",
 		"root/Library/Preferences", "root/Library/Caches", "db/timezone", "run/lockdown", "logs/CrashReporter",
 		"installd/Library/Caches", "keybags"} {
 		if err := os.MkdirAll(filepath.Join(v, d), 0o755); err != nil {

@@ -182,7 +182,8 @@ uint32_t cmn_size(int bit) {
 // with the guest's modes, extended attributes and (unless the caller is to own the copy)
 // owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
 // copied. Returns a Darwin errno.
-int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
+int clone_tree(const char* src, const char* dst, bool own, int depth = 0, bool times = true,
+               bool data = true) {
   struct stat st;
   if (lstat(src, &st) != 0) return d::err(errno);
   struct stat guest = st;
@@ -204,11 +205,26 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
       char s2[path::kMax], d2[path::kMax];
       if (snprintf(s2, sizeof s2, "%s/%s", src, de->d_name) >= static_cast<int>(sizeof s2) ||
           snprintf(d2, sizeof d2, "%s/%s", dst, de->d_name) >= static_cast<int>(sizeof d2)) { e = d::ENAMETOOLONG_; break; }
-      if ((e = clone_tree(s2, d2, own, depth + 1))) break;
+      if ((e = clone_tree(s2, d2, own, depth + 1, times, data))) break;
     }
     closedir(dir);
     if (e) return e;
   } else if (S_ISREG(st.st_mode)) {
+    // copyfile(3) with COPYFILE_METADATA and not COPYFILE_DATA makes the file without its
+    // bytes; clonefile and COPYFILE_ALL copy them.
+    if (!data) {
+      int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.st_mode & 07777) | 0600);
+      if (out < 0) return d::err(errno);
+      close(out);
+      if (!times) return 0;
+      struct timespec ts0[2] = {st.st_atim, st.st_mtim};
+      utimensat(AT_FDCWD, dst, ts0, AT_SYMLINK_NOFOLLOW);
+      d::set_guest_mode(dst, -1, guest.st_mode & 07777, false);
+      if (uint32_t fl0 = d::get_guest_flags(src, -1, false)) d::set_guest_flags(dst, -1, fl0, false);
+      if (own) d::set_owner(dst, -1, proc::cred().euid, proc::cred().egid, false, true);
+      else d::set_owner(dst, -1, guest.st_uid, guest.st_gid, false, true);
+      return 0;
+    }
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return d::err(errno);
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.st_mode & 07777) | 0600);
@@ -256,10 +272,35 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0) {
     uint32_t hperms = (st.st_mode & 07777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
     if (gperms != hperms) d::set_guest_mode(dst, -1, gperms, false);
     if (uint32_t fl = d::get_guest_flags(src, -1, false)) d::set_guest_flags(dst, -1, fl, false);
+    // APFS's clonefile, and copyfile(3) with COPYFILE_STAT, give the copy the source's times.
+    if (times) {
+      struct timespec ts[2] = {st.st_atim, st.st_mtim};
+      utimensat(AT_FDCWD, dst, ts, AT_SYMLINK_NOFOLLOW);
+    }
   }
   if (own) d::set_owner(dst, -1, proc::cred().euid, proc::cred().egid, false, true);
   else d::set_owner(dst, -1, guest.st_uid, guest.st_gid, false, true);
   return 0;
+}
+
+// Removes a file, a symbolic link or a whole directory tree: copyfile's COPYFILE_UNLINK and
+// COPYFILE_MOVE, and exchangedata's fallback. Returns a Darwin errno.
+int remove_tree(const char* host) {
+  struct stat st;
+  if (lstat(host, &st) != 0) return d::err(errno);
+  if (!S_ISDIR(st.st_mode)) return unlink(host) == 0 ? 0 : d::err(errno);
+  DIR* dir = opendir(host);
+  if (!dir) return d::err(errno);
+  int e = 0;
+  while (dirent* de = readdir(dir)) {
+    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+    char p[path::kMax];
+    if (snprintf(p, sizeof p, "%s/%s", host, de->d_name) >= static_cast<int>(sizeof p)) { e = d::ENAMETOOLONG_; break; }
+    if ((e = remove_tree(p))) break;
+  }
+  closedir(dir);
+  if (!e && rmdir(host) != 0) e = d::err(errno);
+  return e;
 }
 
 uint32_t vnode_type(mode_t m) {
@@ -292,9 +333,16 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
                        0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000 | 0x40000 |
                        0x80000 | 0x100000 | 0x200000 | 0x400000 | 0x800000 | 0x10000000 | 0x20000000 | 0x40000000;
   if (!returned && ((common & ~kCmnKnown) || (dir & ~kDirKnown) || (file & ~kFileKnown) || (vol & ~vol_known))) {
-    ILOG(kMissing, "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x", guest_path,
+    // XNU refuses a list that names an attribute it does not know. This knows fewer than XNU,
+    // so a caller asking for one of those gets the rest of what it asked for, not nothing:
+    // the unknown bits are dropped, and the log says which. (Wanted, not yet answered:
+    // ATTR_CMN_ADDEDTIME, ATTR_CMN_DOCUMENT_ID, ATTR_DIR_* beyond ENTRYCOUNT.)
+    ILOG(kMissing, "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x (ignored)", guest_path,
          common & ~kCmnKnown, vol & ~vol_known, dir & ~kDirKnown, file & ~kFileKnown);
-    return Sys::fail(d::EINVAL_);
+    common &= kCmnKnown;
+    vol &= vol_known;
+    dir &= kDirKnown;
+    file &= kFileKnown;
   }
   bool is_dir = S_ISDIR(st.st_mode);
   uint32_t rc = common & kCmnKnown, rv = vol & vol_known, rd = is_dir ? dir & kDirKnown : 0,
@@ -764,6 +812,69 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     }
+    case B_copyfile: {
+      // copyfile(from, to, state, flags). The flags are XNU's (bsd/sys/copyfile.h): ACL 1,
+      // STAT 2, XATTR 4, DATA 8 (COPYFILE_ALL 0xF); EXCL 0x20000, NOFOLLOW_SRC 0x40000,
+      // NOFOLLOW_DST 0x80000, MOVE 0x100000, UNLINK 0x200000, CLONE 0x1000000,
+      // CLONE_FORCE 0x2000000. The data, metadata and attributes come from clone_tree, which
+      // also gives the copy the source's times. A clone cannot be forced where the file system
+      // has none: CLONE_FORCE copies where it cannot share, as CLONE does.
+      uint32_t fl = static_cast<uint32_t>(a[3]);
+      if ((e = at(d::AT_FDCWD_, a[0], !(fl & 0x40000), hp))) { *out = Sys::fail(e); return true; }
+      if ((e = at(d::AT_FDCWD_, a[1], !(fl & 0x80000), hp2))) { *out = Sys::fail(e); return true; }
+      struct stat st;
+      if (lstat(hp2, &st) == 0) {
+        // An existing destination is refused unless the caller said it may go (XNU's rule), and
+        // COPYFILE_UNLINK unlinks a file: a directory is not one to unlink.
+        if (!(fl & 0x200000)) { *out = Sys::fail(d::EEXIST_); return true; }
+        if (S_ISDIR(st.st_mode)) { *out = Sys::fail(d::EISDIR_); return true; }
+        if (unlink(hp2) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      } else if (errno != ENOENT) {
+        *out = Sys::fail(d::err(errno));
+        return true;
+      }
+      e = clone_tree(hp, hp2, proc::cred().euid != 0, 0, (fl & 0x2) != 0, (fl & 0x8) != 0);
+      ILOG(kLoad, "copyfile %s -> %s flags %#x: %d", hp, hp2, fl, e);
+      if (!e && (fl & 0x100000)) remove_tree(hp);  // COPYFILE_MOVE
+      *out = e ? Sys::fail(e) : Sys::ok();
+      return true;
+    }
+    case B_delete: {
+      // delete(path): a file, or a directory where it is one and empty.
+      if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
+      struct stat st;
+      if (lstat(hp, &st) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      *out = host(S_ISDIR(st.st_mode) ? rmdir(hp) : unlink(hp));
+      return true;
+    }
+    case B_exchangedata: {
+      // exchangedata(path1, path2, options): the two files trade places. renameat2 exchanges
+      // the directory entries, which is what XNU does. Where the file system has no exchange
+      // the contents trade places instead: a reader that already has one of them open keeps
+      // what it opened, where XNU's would see the other file.
+      if ((e = path::resolve(gstr(a[0]), false, hp)) || (e = path::resolve(gstr(a[1]), false, hp2))) {
+        *out = Sys::fail(e);
+        return true;
+      }
+      if (syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, 2 /*RENAME_EXCHANGE*/) == 0) {
+        *out = Sys::ok();
+        return true;
+      }
+      int r = errno;
+      if (r != EINVAL && r != ENOSYS && r != EOPNOTSUPP) { *out = Sys::fail(d::err(r)); return true; }
+      char tmp[path::kMax];
+      if (snprintf(tmp, sizeof tmp, "%s.ikernel-exchange", hp) >= static_cast<int>(sizeof tmp)) {
+        *out = Sys::fail(d::ENAMETOOLONG_);
+        return true;
+      }
+      if ((e = clone_tree(hp, tmp, true))) { *out = Sys::fail(e); return true; }
+      if ((e = remove_tree(hp)) || (e = clone_tree(hp2, hp, true))) { remove_tree(tmp); *out = Sys::fail(e); return true; }
+      remove_tree(hp2);
+      e = clone_tree(tmp, hp2, true);
+      remove_tree(tmp);
+      *out = e ? Sys::fail(e) : Sys::ok();
+      return true;
+    }
     case B_rmdir:
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
@@ -1225,7 +1336,40 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(r);
       return true;
     }
-    case B_listxattr: case B_flistxattr: *out = Sys::ok(0); return true;
+    case B_listxattr: case B_flistxattr: {
+      // (path|fd, namebuf, size, options). The names are the guest's: the firmware's own
+      // attributes, with the "user." the host keeps them under taken off, and none of
+      // user.idroid.* (the mode, owner and flags kept here for the guest). XATTR_NOFOLLOW 1.
+      char names[8192];
+      ssize_t got;
+      if (n == B_flistxattr) {
+        got = flistxattr(static_cast<int>(a[0]), names, sizeof names);
+      } else {
+        const char* p = gstr(a[0]);
+        if (!p) { *out = Sys::fail(d::EFAULT_); return true; }
+        if ((e = path::resolve(p, !(a[3] & 1), hp))) { *out = Sys::fail(e); return true; }
+        got = (a[3] & 1) ? llistxattr(hp, names, sizeof names) : listxattr(hp, names, sizeof names);
+      }
+      if (got < 0) {
+        *out = Sys::fail((errno == ENOTSUP || errno == EOPNOTSUPP) ? d::ENOATTR_ : d::err(errno));
+        return true;
+      }
+      char listed[8192];
+      size_t total = 0;
+      for (ssize_t i = 0; i < got; i += static_cast<ssize_t>(strlen(names + i)) + 1) {
+        if (strncmp(names + i, "user.", 5) != 0 || strncmp(names + i, "user.idroid.", 12) == 0) continue;
+        size_t len = strlen(names + i + 5) + 1;
+        if (total + len > sizeof listed) break;
+        memcpy(listed + total, names + i + 5, len);
+        total += len;
+      }
+      if (!a[1] && a[2]) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (a[2] == 0) { *out = Sys::ok(total); return true; }
+      if (a[2] < total) { *out = Sys::fail(d::ERANGE_); return true; }
+      memcpy(gp<uint8_t>(a[1]), listed, total);
+      *out = Sys::ok(total);
+      return true;
+    }
     case B_setsid:
       setsid();  // best effort on the host; the guest always becomes a session leader
       *out = Sys::ok(static_cast<uint64_t>(proc::self_pid()));

@@ -135,6 +135,21 @@
     <string name="local_hint">Select the original iPhone 14 IPSW from local storage. Small Apple key requests may still be needed.</string>
 
 
+    <!-- The files between Android and iOS (IosFiles, TransferActivity, IosFilesProvider):
+         iOS's root is the app's files/root, so a copy is a write to it. -->
+    <string name="transfer_title">Files between Android and iOS</string>
+    <string name="transfer_detail">Browse iOS\'s files, send files into iOS, and copy them to Downloads/iDroid</string>
+    <string name="transfer_root_title">iOS</string>
+    <string name="transfer_root_summary">The iPhone\'s files, in iDroid</string>
+    <string name="transfer_up">Up</string>
+    <string name="transfer_send">Send here</string>
+    <string name="transfer_receive">Copy all to Android</string>
+    <string name="transfer_sent">Sent %1$d file(s) to iOS</string>
+    <string name="transfer_received">Copied %1$d file(s) to Android\'s Downloads/iDroid</string>
+    <string name="transfer_nothing_new">Nothing new to copy</string>
+    <string name="transfer_failed">Could not copy: %1$s</string>
+    <string name="transfer_no_picker">No file picker available.</string>
+
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">Settings</string>
     <string name="settings_version">Version %1$s</string>

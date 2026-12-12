@@ -53,6 +53,50 @@ Still open in v0.5 and on `main`:
   edge of the screen, or the Back button. A swipe an iOS app takes from the right edge itself
   (Safari's forward) does not reach it for that.
 
+## iOS's Files app: Recents empty, some apps' share sheet blank, compression failing
+
+The firmware's `fileproviderd` reaches the file system through calls `ikernel` answers. Several
+of them were missing — `copyfile`, `delete`, `exchangedata`, `listxattr` (which always answered
+"no attributes"), the kqueue filter a file's changes arrive on (`EVFILT_VNODE`, registered and
+never firing), and a `getattrlist` that refused a request naming any attribute it did not know —
+and a file provider that gets errors from those has nothing to list: Files' **Recents** and
+**Recently Deleted** come up empty, a share sheet that lists files is blank, and a compression
+is refused. They are implemented now, from reading the code paths: a `listxattr` that reports the
+firmware's own attributes, a `copyfile` that copies bytes and metadata, a `delete`, an
+`exchangedata`, a vnode watch over the host's `inotify`, and a `getattrlist` that answers what it
+knows. **Not yet confirmed on a device**: expect these to fix the three symptoms, and report with
+logs where one still shows.
+
+Two deviations from XNU, both without an equivalent in Linux:
+
+- **`exchangedata(2)`** — where the file system cannot exchange two directory entries
+  (`renameat2`'s `RENAME_EXCHANGE`), the files' contents trade places instead: a process that
+  already has one of them open keeps what it opened, where XNU's would see the other file.
+- **`getattrlist(2)`** — an attribute this kernel does not answer is dropped and the rest of
+  the request is answered, where XNU refuses the whole list. A caller asking only for one of
+  those gets a result without it rather than `EINVAL`.
+
+Still unimplemented: `searchfs(2)` and `getdirentriesattr(2)`, both `ENOSYS` (the first is what
+Spotlight's indexer asks for, the second a bulk directory listing).
+
+## Moving files between Android and iOS
+
+iOS's root is the app's `files/root`, so no protocol is needed to move a file across: one
+program writes to both. Three ways to do it:
+
+- **Settings → Files between Android and iOS** (`TransferActivity`): browse the iOS tree, "Send
+  here" to copy any Android file into the directory shown, "Copy all to Android" to take a
+  directory's files into Android's `Download/iDroid`.
+- **The system's file picker**: the app offers iOS as a storage volume (`IosFilesProvider`, a
+  `DocumentsProvider`), so any app's open/save dialog, and Android's own Files app, can read a
+  file from iOS or save one into it.
+- **By hand**: `adb push` into `/data/data/dev.idroid.panel/files/root/private/var/mobile/Media`
+  (`run-as dev.idroid.panel` on a debug build).
+
+A file written from Android has no owner attribute (only `ikernel` writes those, for the
+guest's own calls), so iOS sees it as owned by the host user the app's uid maps to. Files are
+made readable and writable for everyone for that reason (0666, 0777 for a directory).
+
 ## How long it takes
 
 On the test phone (Adreno 840), preparing the firmware takes about two minutes after the download,

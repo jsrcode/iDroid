@@ -34,6 +34,7 @@ scripts/build-audio.sh      # the speaker's driver      -> build/guest-audio
 scripts/build-dns.sh        # DNS for Network.framework -> build/guest-dns
 scripts/build-installer.sh  # the IPA installer         -> build/guest-installer
 scripts/build-apk.sh        # the Android app           -> build/apk/idroid.apk
+scripts/build-all.sh        # all of the above, on a machine with Xcode (see below)
 ```
 
 `scripts/build-apk.sh` also compiles `tools/fwprep` for Android (with Go) and packs whatever
@@ -56,6 +57,37 @@ scripts/build-apk.sh
 > **Signing note:** The project's release signing key is private (`KNOWN-ISSUES.md`). Local
 > builds use your local keystore; if you distribute a modified build, change the app name,
 > package name, and icon as required by [TRADEMARKS.md](../TRADEMARKS.md).
+
+## A build without macOS (Linux, WSL)
+
+The Android part builds without Xcode: `ikernel`, `fwprep` and the APK are made by the Android
+SDK and NDK. What needs Xcode are the arm64e iOS binaries and the Metal bundle
+(`guest/audio`, `guest/dns`, `guest/installer`, `gpu/*`). A build made without them is a
+working app that lacks sound, the camera, the IPA installer, and hardware rendering:
+`scripts/build-apk.sh` prints a `build-apk.sh: no …` line for each and still makes the APK.
+
+To pack a complete APK from Linux or WSL, take those pieces from a release APK (they are the
+same binaries the release ships) into the paths `scripts/build-apk.sh` reads:
+
+| In the release APK | Put at | Built by |
+| --- | --- | --- |
+| `assets/daemons/idroid-installd` | `build/guest-installer/idroid-installd` | `scripts/build-installer.sh` |
+| `assets/daemons/idroid-dns` | `build/guest-dns/idroid-dns` | `scripts/build-dns.sh` |
+| `assets/audio/iDroidAudio.driver/` | `build/guest-audio/iDroidAudio.driver/` | `scripts/build-audio.sh` |
+| `assets/camera/ISP.mediacapture` | `build/camera/ISP.mediacapture` | `scripts/build-camera.sh` |
+| `assets/gpu/`, `assets/gpu-watch/` | `build/gpu/{host,bundle,bundle-watch,driver}` | `scripts/build-gpu.sh` |
+
+```sh
+# WSL, Ubuntu 24.04: the NDK, the SDK's build-tools and platform 36, JDK 17, Go, Ninja, CMake.
+sudo apt install -y openjdk-17-jdk-headless ninja-build cmake unzip zip rsync
+scripts/build.sh && scripts/build-fwprep.sh && scripts/build-apk.sh
+```
+
+`scripts/build-apk.sh` takes the version from `git describe`; without a git checkout (a source
+archive, or a copy without `.git`) it says so and needs the two numbers given to it:
+`VERSION_NAME=0.5 VERSION_CODE=50 scripts/build-apk.sh`. Building `tools/fwprep` with Go
+outside a git checkout also needs `GOFLAGS=-buildvcs=false` (Go otherwise asks git for the
+revision and fails).
 
 ## Deploying from a computer (`scripts/demo.sh`)
 
