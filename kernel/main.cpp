@@ -171,6 +171,7 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
+  trap::init_inode_table();  // shared by every process: an id packed by one is named by another
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   iokit::init();

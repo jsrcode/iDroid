@@ -36,8 +36,9 @@
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 
-// Defined below (fsgetpath's inode table); getattrlist fills it.
+// Defined below (fsgetpath's inode table); getattrlist fills it, init_inode_table makes it.
 void remember_inode(const char* guest_path, int32_t fsid, uint64_t ino);
+void init_inode_table();
 
 namespace {
 
@@ -387,6 +388,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   // through parent ids until they meet it.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
   if (vol_root) st.st_ino = 2;
+  // Every object whose attributes are packed here is one a caller may later name by its id
+  // alone: fsgetpath is how Foundation turns a URL into a file reference before it renames
+  // over a file, copies one, or deletes one. A listing packs hundreds of entries per call,
+  // and remembering only the entry that asked for ATTR_CMN_FULLPATH (below) left every
+  // other id to be found by walking the volume, which gives up after 4096 objects. Past
+  // that point every such operation failed as "file not found" (-43, fnfErr).
+  remember_inode(guest_path[0] ? guest_path : "/", mnt.fsid, st.st_ino);
   auto ts = [&](const struct timespec& t) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; o.put(v, 16); };
   for (int b = 0; b < 31; ++b) {
     if (!(rc & (1u << b))) continue;
@@ -416,7 +424,6 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x2000000: o.put64(st.st_ino); break;
       case 0x4000000: o.put64(vol_root ? 1 : 2); break;
       case 0x8000000:
-        remember_inode(guest_path, mnt.fsid, st.st_ino);
         o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1));
         break;
       case 0x10000000: ts(st.st_ctim); break;
@@ -752,29 +759,51 @@ const char* mount_point(int32_t fsid) {
 // remembered, and a miss walks the volume, so that an id from a directory listing made by
 // another process still resolves. Without this the answer was ENOENT, "no such file or
 // directory", from a rename, a copy or a delete that had a valid file handle.
+//
+// The table is in the shared arena, not in the process: the ids a list is built from are
+// packed by the provider's process (fileproviderd) and then named by the app's (Files), and
+// a table of one process's own leaves the other to walk the volume for every id. That walk
+// is what made a delete, a copy or a compress fail as "file not found" while the file was
+// right there in the list.
 namespace {
 struct InodePath {
-  uint64_t ino;
-  int32_t fsid;
+  std::atomic<uint64_t> ino;
+  std::atomic<int32_t> fsid;
   char path[192];
 };
-constexpr int kInodePaths = 4096;
-InodePath g_inode_paths[kInodePaths];  // the process's own; a hit needs no scan
-int g_inode_next;
+constexpr int kInodePaths = 8192;
+struct InodeTable {
+  shm::Lock lock;
+  std::atomic<uint32_t> next;
+  InodePath slot[kInodePaths];
+};
+InodeTable* g_inodes;
 }  // namespace
 
+// Called once, before the first fork, so that every process shares the one table.
+void init_inode_table() { g_inodes = shm::make<InodeTable>(); }
+
 void remember_inode(const char* guest_path, int32_t fsid, uint64_t ino) {
-  if (!guest_path || !guest_path[0] || strlen(guest_path) >= sizeof g_inode_paths[0].path) return;
-  InodePath& s = g_inode_paths[g_inode_next];
+  if (!guest_path || !guest_path[0] || strlen(guest_path) >= sizeof g_inodes->slot[0].path) return;
+  if (!g_inodes) return;
+  shm::Hold h(g_inodes->lock);
+  InodePath& s = g_inodes->slot[g_inodes->next];
   s.ino = ino;
   s.fsid = fsid;
   memcpy(s.path, guest_path, strlen(guest_path) + 1);
-  g_inode_next = (g_inode_next + 1) % kInodePaths;
+  g_inodes->next = (g_inodes->next + 1) % kInodePaths;
 }
 
 const char* lookup_inode(int32_t fsid, uint64_t ino) {
-  for (const auto& s : g_inode_paths)
+  if (!g_inodes) return nullptr;
+  for (const auto& s : g_inodes->slot)
     if (s.path[0] && s.ino == ino && s.fsid == fsid) return s.path;
+  // A caller that took its ids from a volume's own listing names that volume; one that took
+  // them elsewhere may name another (the device number stat reported before it was made the
+  // mount's, a volume reached through a firmlink). The inode numbers are the host's and
+  // unique across the guest's volumes, so the id alone still names one object.
+  for (const auto& s : g_inodes->slot)
+    if (s.path[0] && s.ino == ino) return s.path;
   return nullptr;
 }
 
@@ -782,8 +811,11 @@ const char* lookup_inode(int32_t fsid, uint64_t ino) {
 // holds the Files app's own trees. The ids of directories come from the host, so a file
 // the guest made through a path it knew is found the same way a listing would find it.
 bool scan_for_inode(int32_t fsid, uint64_t ino, char* out, size_t out_size) {
+  // An id whose fsid is not one of the guest's (the raw host device number an unfixed stat
+  // reported, a snapshot's, a copied volume's) still names one object: the whole root is
+  // searched, and the inode numbers of the host make the match unambiguous.
   const char* top = mount_point(fsid);
-  if (!top) return false;
+  if (!top) top = "/";
   struct Level {
     char path[192];
   };
@@ -792,7 +824,9 @@ bool scan_for_inode(int32_t fsid, uint64_t ino, char* out, size_t out_size) {
   snprintf(queue[tail].path, sizeof queue[tail].path, "%s", *top ? top : "/");
   ++tail;
   int visited = 0;
-  while (head < tail && visited < 4096) {
+  // Files' own trees hold more than the old 4096 objects, and a missed walk is an operation
+  // that fails as "file not found": the walk goes deeper into the volume before giving up.
+  while (head < tail && visited < 32768) {
     char guest[192];
     memcpy(guest, queue[head].path, sizeof guest);
     ++head;

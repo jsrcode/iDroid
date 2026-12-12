@@ -40,6 +40,10 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		"mobile/Library/Mobile Documents", "mobile/Library/Mobile Documents/com~apple~CloudDocs",
 		"mobile/Library/Application Support/FileProvider", "mobile/Containers/Data/Application",
 		"mobile/Containers/Shared/AppGroup",
+		// The local provider's own storage, which "On My iPhone" is a provider over, and the
+		// trash a delete out of it goes through.
+		"mobile/Library/FileProvider", "mobile/Library/FileProvider/File Provider Storage",
+		"mobile/Library/FileProvider/.Trash",
 		// Where a delete puts a file before it is gone for good: Files' "Recently
 		// Deleted" lists what is in these, and a delete with nowhere to put it fails.
 		"mobile/Library/Mobile Documents/.Trash", "mobile/Media/.Trash", "mobile/.Trash",

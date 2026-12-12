@@ -258,6 +258,7 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
     disk_stat(&st, raw, rdev);
     d::stat_from_linux(st, gp<d::stat64_>(out));
     gp<d::stat64_>(out)->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
+    if (int32_t dev = volume_dev(host_path); dev >= 0) gp<d::stat64_>(out)->dev = dev;
     return Sys::ok();
   }
   if (r != 0 && errno == ENOENT && !strcmp(host_path, torch::kDevice)) {
@@ -1665,7 +1666,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       char found[192];
       if (!known && fsgetpath_for(static_cast<int32_t>(fsid[0]), a[3], found, sizeof found)) known = found;
       if (!known) {
-        ILOG(kMissing, "fsgetpath dev %#x ino %llu", fsid[0], (unsigned long long)a[3]);
+        // The id, the volume and the program: without them the log cannot say which
+        // listing's ids went unresolved, and every such miss is an operation the guest
+        // reports as "file not found" (-43, fnfErr).
+        ILOG(kMissing, "fsgetpath %#x/%llu: no path in %s", fsid[0], (unsigned long long)a[3], g_exe_path);
         return Sys::fail(d::ENOENT_);
       }
       size_t len = strlen(known) + 1;

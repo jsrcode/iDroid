@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v11\n"
+const launchdPruneVersion = "p1-2-v12\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -122,7 +122,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.modelcatalogd",
 	"com.apple.modelmanagerd",
 	"com.apple.visualintelligenced",
-	"com.apple.spotlightknowledged.updater",
 	"com.apple.parsecd",
 	"com.apple.triald",
 	"com.apple.fitcore",
@@ -292,6 +291,12 @@ var launchdReenabledLabels = []string{
 	"com.apple.sharingd",
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
+	// Spotlight's indexers. The Files app's Recents list and its search are answers out of
+	// the index they build, and a provider with no index answers "content unavailable"
+	// rather than an empty list: Recently Deleted and Recents were both that.
+	"com.apple.searchd",
+	"com.apple.corespotlightservice",
+	"com.apple.spotlight.IndexAgent",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -323,6 +328,10 @@ var launchdEagerLabels = map[string]bool{
 	"com.apple.fileproviderd":     true,
 	"com.apple.filecoordinationd": true,
 	"com.apple.quicklookd":        true,
+	// The index behind Recents and the Files app's search.
+	"com.apple.searchd":              true,
+	"com.apple.corespotlightservice": true,
+	"com.apple.spotlight.IndexAgent": true,
 }
 
 // Core system daemons whose launchd.plist definitions stay completely untouched (eager
