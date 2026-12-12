@@ -135,5 +135,10 @@ KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
-ls -l "$O/idroid.apk"
+# Every build keeps its own copy, named by the version it carries: a file replaced in place
+# cannot be told from the build before it, and the version a phone runs is what a bug report
+# names. idroid.apk stays the newest, for the scripts that install it.
+NAMED="$O/idroid-$VERSION_NAME-$VERSION_CODE.apk"
+cp "$O/idroid.apk" "$NAMED"
+ls -l "$O/idroid.apk" "$NAMED"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"

@@ -117,18 +117,50 @@ makes the next log name the failure:
   write a table of them by program and errno. A report of a failure from now on carries its
   cause.
 
+### The third round: the identity of a file
+
+A second log bundle (with the failure table in it) named the call behind most of the symptoms:
+**`fsgetpath(2)` answered `ENOENT` 1312 times**, 1176 of them in Files. That call is how
+Foundation turns a file object id back into a path - the step before a rename, a copy, a delete,
+a compress, and before a preview. Every miss reaches the user as `-43` ("the file could not be
+found"), which is why a file that is plainly in the list cannot be deleted, and why a compress
+says "no such file or directory" about its own source. Four faults fed it:
+
+- **Only the object that asked for `ATTR_CMN_FULLPATH` was remembered.** A directory listing
+  packs a hundred entries per `getattrlist` call without asking for a full path, so nearly every
+  id it returned was unknown, and each later lookup walked the volume instead (next item).
+  Every object whose attributes are packed is remembered now, `getattrlist` and
+  `getattrlistbulk` alike.
+- **The table was one process's own.** The ids in a list are packed by `fileproviderd` and named
+  by Files, so a per-process table left the second process to walk the volume for every id. The
+  table lives in the shared arena now (`init_inode_table`, made before the first fork) and holds
+  8192 entries.
+- **The walk gave up at 4096 objects**, which Files' own trees exceed, and it refused ids whose
+  fsid was not one of the guest's mounts - but `stat(2)` reported the raw host device number
+  there while `getattrlist` and `fsgetpath` use the guest's fsid, so the two ids of one file did
+  not match. `stat` (`do_stat`, `fstat`, and the disk-node paths) reports the guest device
+  number everywhere now, and an id of an unknown volume searches the whole root.
+- **A miss now logs the id, the volume and the program** (under `--log missing`), so the next
+  bundle names what still goes unresolved instead of only counting it.
+
+Also in this round: Spotlight's indexers (`searchd`, `corespotlightservice`,
+`spotlight.IndexAgent`) are out of the pruned list - the index behind Recents and Files' search
+is theirs, and a provider with no index answers "content unavailable" rather than an empty
+list.
 ## Moving files between Android and iOS
 
 iOS's root is the app's `files/root`, so no protocol is needed to move a file across: one
 program writes to both. Three ways to do it:
 
 - **Settings → Files between Android and iOS** (`TransferActivity`): a file manager over the
-  iOS tree that opens at **My iPhone** (`/private/var/mobile/Media`, the folder the firmware's
-  Files app shows under "On My iPhone" and Photos reads - a file put there is in both), with a
-  back button, the path as breadcrumbs, a per-entry menu (open, copy to Android, delete), hidden
-  files behind an option, and the two directions of a copy at the bottom ("Send here" takes any
-  Android file into the folder shown; "Copy all to Android" takes the folder's files, a folder's
-  own included, into Android's `Download/iDroid`).
+  iOS tree that opens at **the guest's root**, the whole of iOS at the paths iOS itself uses, so
+  that a path names the same file in both systems. (It used to open inside
+  `/private/var/mobile/Media`, which showed that one folder's files and nothing else, so the two
+  trees looked unrelated.) Its menu jumps to "My iPhone" (that shared folder, which Photos also
+  reads) or back to the top. It has a back button, the path as breadcrumbs, a per-entry menu
+  (open, copy to Android, delete), hidden files behind an option, and the two directions of a
+  copy at the bottom ("Send here" takes any Android file into the folder shown; "Copy all to
+  Android" takes the folder's files, a folder's own included, into Android's `Download/iDroid`).
 - **The system's file picker**: the app offers iOS as a storage volume (`IosFilesProvider`, a
   `DocumentsProvider`), so any app's open/save dialog, and Android's own Files app, can read a
   file from iOS or save one into it.

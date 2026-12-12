@@ -144,8 +144,9 @@
     <string name="transfer_nothing_new">没有新的文件可复制</string>
     <string name="transfer_failed">复制失败：%1$s</string>
     <string name="transfer_no_picker">无法打开系统文件选择器</string>
-    <string name="transfer_root_title">我的 iPhone</string>
-    <string name="transfer_root_summary">“我的 iPhone”里的文件，iOS 与 Photos 都能看到</string>
+    <string name="transfer_root_title">iPhone</string>
+    <string name="transfer_root_summary">整个 iOS 文件系统，路径与 iOS 自己用的相同</string>
+    <string name="transfer_media">我的 iPhone（共享文件夹）</string>
     <string name="transfer_empty">这里还没有文件</string>
     <string name="transfer_folder">文件夹</string>
     <string name="transfer_open">打开</string>
@@ -153,7 +154,7 @@
     <string name="transfer_delete">删除</string>
     <string name="transfer_delete_confirm">删除“%1$s”？文件夹会连同里面的内容一起删除。</string>
     <string name="transfer_delete_failed">无法删除 %1$s</string>
-    <string name="transfer_home">回到我的 iPhone</string>
+    <string name="transfer_home">回到最上层</string>
     <string name="transfer_show_hidden">显示隐藏文件</string>
     <string name="transfer_hide_hidden">隐藏隐藏文件</string>
 

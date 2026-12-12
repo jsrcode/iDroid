@@ -41,12 +41,11 @@ import java.util.Locale;
  * The files iOS has, from Android: one folder at a time, both directions of a copy, and the
  * actions a file manager has (open, copy across, delete).
  *
- * It opens at the folder the two systems share: "My iPhone", /private/var/mobile/Media, the
- * one place iOS's Files app shows under "On My iPhone" and Photos reads. A file put there is
- * visible in both, and one copied out is found on the Android side in Downloads/iDroid.
- * Starting anywhere else (the old screen started at /private/var/mobile, a folder of the
- * system's own that Files does not show) is why the location was hard to find: what is shown
- * here is a place the phone's own file list has, not a path of the firmware.
+ * It opens at the guest's root, the whole of iOS: every file the firmware has, at the path
+ * iOS itself uses, so that a path seen in either system names the same file in the other.
+ * Starting inside one folder of the firmware ("My iPhone", /private/var/mobile/Media) showed
+ * that folder's files and nothing else, and the two sides' trees looked unrelated. The
+ * shared folder is one entry of the menu, not the top of the screen.
  *
  * There is no protocol between the two sides: iOS's root is this app's files/root, so a copy
  * is a write to it (IosFiles).
@@ -54,8 +53,11 @@ import java.util.Locale;
 public final class TransferActivity extends Activity {
     private static final int PICK = 0x4653;
 
-    /** My iPhone: the guest folder Files and Photos both show. */
-    private static final String HOME = "/private/var/mobile/Media";
+    /** The guest's root: the top of the firmware, and of what the two systems share. */
+    private static final String HOME = "/";
+
+    /** "My iPhone": the folder iOS's Files app shows under that name, and Photos reads. */
+    private static final String MEDIA = "/private/var/mobile/Media";
 
     private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84;
     private static final int CARD = 0xFF1C1C1E, BG = 0xFF000000;
@@ -383,17 +385,19 @@ public final class TransferActivity extends Activity {
     private void menu() {
         final List<String> items = new ArrayList<>();
         items.add(getString(R.string.transfer_home));
+        items.add(getString(R.string.transfer_media));
         items.add(hidden ? getString(R.string.transfer_hide_hidden) : getString(R.string.transfer_show_hidden));
         items.add(getString(R.string.transfer_receive));
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setItems(items.toArray(new String[0]), (d, which) -> {
-                    if (which == 0) {
-                        File home = location(HOME);
-                        if (home != null) {
-                            dir = home;
+                    String jump = which == 0 ? HOME : which == 1 ? MEDIA : null;
+                    if (jump != null) {
+                        File f = location(jump);
+                        if (f != null) {
+                            dir = f;
                             reload();
                         }
-                    } else if (which == 1) {
+                    } else if (which == 2) {
                         hidden = !hidden;
                         reload();
                     } else {

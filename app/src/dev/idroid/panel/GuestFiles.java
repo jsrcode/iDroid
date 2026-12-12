@@ -69,7 +69,12 @@ final class GuestFiles {
                 "private/var/mobile/Library/Mobile Documents",
                 "private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs",
                 "private/var/mobile/Library/Application Support/FileProvider",
+                // The local provider's own storage: "On My iPhone" is a provider over this, and a
+                // provider whose root is absent answers "content unavailable" for every list.
+                "private/var/mobile/Library/FileProvider",
                 "private/var/mobile/Library/Caches/com.apple.DocumentManager",
+                "private/var/mobile/Library/FileProvider/.Trash",
+                "private/var/mobile/Library/FileProvider/File Provider Storage",
                 "private/var/mobile/Containers/Data/Application",
                 "private/var/mobile/Containers/Data/SystemData",
                 "private/var/mobile/Containers/Shared/AppGroup",

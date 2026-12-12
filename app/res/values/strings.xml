@@ -146,8 +146,9 @@
     <string name="transfer_nothing_new">Nothing new to copy</string>
     <string name="transfer_failed">Could not copy: %1$s</string>
     <string name="transfer_no_picker">No file picker available.</string>
-    <string name="transfer_root_title">My iPhone</string>
-    <string name="transfer_root_summary">On My iPhone · shared with the iPhone</string>
+    <string name="transfer_root_title">iPhone</string>
+    <string name="transfer_root_summary">The whole of iOS, at the paths iOS itself uses</string>
+    <string name="transfer_media">My iPhone (shared folder)</string>
     <string name="transfer_empty">Nothing here yet</string>
     <string name="transfer_folder">Folder</string>
     <string name="transfer_open">Open</string>
@@ -155,7 +156,7 @@
     <string name="transfer_delete">Delete</string>
     <string name="transfer_delete_confirm">Delete “%1$s”? A folder is deleted with what it holds.</string>
     <string name="transfer_delete_failed">Could not delete %1$s</string>
-    <string name="transfer_home">Go to My iPhone</string>
+    <string name="transfer_home">Go to the top</string>
     <string name="transfer_show_hidden">Show hidden files</string>
     <string name="transfer_hide_hidden">Hide hidden files</string>
 
