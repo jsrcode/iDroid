@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v10\n"
+const launchdPruneVersion = "p1-2-v11\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -122,7 +122,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.modelcatalogd",
 	"com.apple.modelmanagerd",
 	"com.apple.visualintelligenced",
-	"com.apple.spotlightknowledged",
 	"com.apple.spotlightknowledged.updater",
 	"com.apple.parsecd",
 	"com.apple.triald",
@@ -231,12 +230,12 @@ var launchdDisabledLabels = []string{
 	"com.apple.mediaanalysisd",
 	"com.apple.photoanalysisd",
 
-	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.searchd",
+	// Widgets / Accessibility / Background indexers. Spotlight's own daemons are not here:
+	// searchd, corespotlightservice and spotlight.IndexAgent build the index the Files app's
+	// Recents list and Spotlight search read; with none of them running that list is not
+	// empty but unavailable ("content unavailable").
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
-	"com.apple.corespotlightservice",
-	"com.apple.spotlight.IndexAgent",
 	"com.apple.siriappintentsd",
 	"com.apple.remoteappintentsd",
 	"com.apple.contacts.postersyncd",
@@ -316,6 +315,14 @@ var launchdDisabledAppExtensions = []string{}
 //	(issue #342, a Xiaomi 15 and a Galaxy S23 Ultra with the same twelve traps).
 var launchdEagerLabels = map[string]bool{
 	"com.apple.chronod": true,
+	// The Files app's own daemons. Its lists are built by fileproviderd over the local
+	// provider, a copy in or out goes through filecoordinationd, and a preview or a
+	// thumbnail through quicklookd: each is asked for by Mach service at the moment a list
+	// opens, and a launchd that must start it then answers the client's first message too
+	// late for it to stay connected.
+	"com.apple.fileproviderd":     true,
+	"com.apple.filecoordinationd": true,
+	"com.apple.quicklookd":        true,
 }
 
 // Core system daemons whose launchd.plist definitions stay completely untouched (eager

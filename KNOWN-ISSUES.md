@@ -79,14 +79,56 @@ Two deviations from XNU, both without an equivalent in Linux:
 Still unimplemented: `searchfs(2)` and `getdirentriesattr(2)`, both `ENOSYS` (the first is what
 Spotlight's indexer asks for, the second a bulk directory listing).
 
+### The second round: what the device's log could not say
+
+A log bundle from the phone (`idroid-logs-*.zip`) showed the three symptoms as **errors**, not
+empty lists: Files says the content is unavailable (an unknown error), a delete reports **-43**,
+a compression says **no such file or directory**. It could not say which call failed: ikernel logs
+nothing by default (`--log` was never set), the app's logcat holds only its own process, and the
+firmware's own `os_log` output does not reach it. So this round fixes what the code shows and
+makes the next log name the failure:
+
+- **`/var`, `/tmp`, `/etc` did not exist.** A device's root has them as links into `/private`
+  (firmware installs them); `tools/fwprep` never made them, and `ikernel` sets the guest's
+  `HOME=/var/root` and `TMPDIR=/tmp/`. Every operation that stages a file first (`ditto` for a
+  compression, a delete to `/var/mobile/.Trash`, a share sheet's copy, Quick Look) then fails
+  with `ENOENT` before it starts. `fwprep data` makes them now, and the app makes them at every
+  boot (`GuestFiles.dataDirs`) for a Data volume prepared by an older build.
+- **`-43` is `EPROTONOSUPPORT`, and only `socket(2)`/`socketpair(2)` returned it.** Darwin's socket
+  type carries `SOCK_CLOEXEC`/`SOCK_NONBLOCK` in its high bits and XNU masks them off; ikernel
+  passed the whole word to Linux, whose `socketpair(2)` rejects it, so `open_socket`'s
+  `type != SOCK_STREAM` test failed the call. The Files app's XPC transport is exactly such a
+  pair, so every file operation over it was refused. The type is masked now.
+- **Files' own daemons were pruned.** `fileproviderd`, `filecoordinationd` and `quicklookd` had
+  their eager launch removed (they are asked for by Mach service at the moment a list opens, and
+  a launchd that must start them then answers too late), and `searchd`,
+  `corespotlightservice`, `spotlight.IndexAgent` and `spotlightknowledged` were removed
+  outright - the index Recents reads is theirs. All are back; `launchdPruneVersion` is bumped so
+  an existing root is rewritten.
+- **The Files app's provider directories were missing** (`Mobile Documents`, the local file
+  provider's storage, `Containers/Data`): a provider whose root directory is absent answers
+  "content unavailable" rather than an empty list.
+- **`fsgetpath(2)` answered `ENOENT`** for any inode not in a 16-entry table of shared-cache
+  files, though callers ask it about files they have just listed. The inodes getattrlist reports
+  are remembered now, and a miss walks the volume for the id.
+- **Failures are recorded.** Every BSD call that returns an error is written to ikernel's log,
+  at most three times per program, call and errno, whatever `--log` says, and
+  `LogShare`/`SettingsActivity`'s "share the logs" sends `SIGPWR` (30) first, which makes ikernel
+  write a table of them by program and errno. A report of a failure from now on carries its
+  cause.
+
 ## Moving files between Android and iOS
 
 iOS's root is the app's `files/root`, so no protocol is needed to move a file across: one
 program writes to both. Three ways to do it:
 
-- **Settings → Files between Android and iOS** (`TransferActivity`): browse the iOS tree, "Send
-  here" to copy any Android file into the directory shown, "Copy all to Android" to take a
-  directory's files into Android's `Download/iDroid`.
+- **Settings → Files between Android and iOS** (`TransferActivity`): a file manager over the
+  iOS tree that opens at **My iPhone** (`/private/var/mobile/Media`, the folder the firmware's
+  Files app shows under "On My iPhone" and Photos reads - a file put there is in both), with a
+  back button, the path as breadcrumbs, a per-entry menu (open, copy to Android, delete), hidden
+  files behind an option, and the two directions of a copy at the bottom ("Send here" takes any
+  Android file into the folder shown; "Copy all to Android" takes the folder's files, a folder's
+  own included, into Android's `Download/iDroid`).
 - **The system's file picker**: the app offers iOS as a storage volume (`IosFilesProvider`, a
   `DocumentsProvider`), so any app's open/save dialog, and Android's own Files app, can read a
   file from iOS or save one into it.

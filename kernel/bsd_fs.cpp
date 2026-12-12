@@ -35,6 +35,10 @@
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
+
+// Defined below (fsgetpath's inode table); getattrlist fills it.
+void remember_inode(const char* guest_path, int32_t fsid, uint64_t ino);
+
 namespace {
 
 using namespace idroid::gen;
@@ -411,7 +415,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x800000: case 0x1000000: { uint8_t z[16] = {}; o.put(z, 16); break; }
       case 0x2000000: o.put64(st.st_ino); break;
       case 0x4000000: o.put64(vol_root ? 1 : 2); break;
-      case 0x8000000: o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1)); break;
+      case 0x8000000:
+        remember_inode(guest_path, mnt.fsid, st.st_ino);
+        o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1));
+        break;
       case 0x10000000: ts(st.st_ctim); break;
       case 0x20000000: break;  // placed first, above
       // DATA_PROTECT_FLAGS: class D (no protection), what F_GETPROTECTIONCLASS answers.
@@ -735,6 +742,92 @@ const char* mount_point(int32_t fsid) {
   for (const auto& m : kMounts)
     if (m.fsid == fsid) return m.on;
   return nullptr;
+}
+
+// ---- inode to path (fsgetpath) --------------------------------------------------------
+//
+// fsgetpath answers with the path of a file object id, and a caller that has an inode but
+// no path (Foundation, before it replaces a file atomically) asks for one it has just
+// looked up. XNU reads it from the volume's catalog; here the ids seen by getattrlist are
+// remembered, and a miss walks the volume, so that an id from a directory listing made by
+// another process still resolves. Without this the answer was ENOENT, "no such file or
+// directory", from a rename, a copy or a delete that had a valid file handle.
+namespace {
+struct InodePath {
+  uint64_t ino;
+  int32_t fsid;
+  char path[192];
+};
+constexpr int kInodePaths = 4096;
+InodePath g_inode_paths[kInodePaths];  // the process's own; a hit needs no scan
+int g_inode_next;
+}  // namespace
+
+void remember_inode(const char* guest_path, int32_t fsid, uint64_t ino) {
+  if (!guest_path || !guest_path[0] || strlen(guest_path) >= sizeof g_inode_paths[0].path) return;
+  InodePath& s = g_inode_paths[g_inode_next];
+  s.ino = ino;
+  s.fsid = fsid;
+  memcpy(s.path, guest_path, strlen(guest_path) + 1);
+  g_inode_next = (g_inode_next + 1) % kInodePaths;
+}
+
+const char* lookup_inode(int32_t fsid, uint64_t ino) {
+  for (const auto& s : g_inode_paths)
+    if (s.path[0] && s.ino == ino && s.fsid == fsid) return s.path;
+  return nullptr;
+}
+
+// Walks the volume for the id: breadth first from its mount point, down to a depth that
+// holds the Files app's own trees. The ids of directories come from the host, so a file
+// the guest made through a path it knew is found the same way a listing would find it.
+bool scan_for_inode(int32_t fsid, uint64_t ino, char* out, size_t out_size) {
+  const char* top = mount_point(fsid);
+  if (!top) return false;
+  struct Level {
+    char path[192];
+  };
+  static thread_local Level queue[512];  // a trap on another thread scans its own
+  size_t head = 0, tail = 0;
+  snprintf(queue[tail].path, sizeof queue[tail].path, "%s", *top ? top : "/");
+  ++tail;
+  int visited = 0;
+  while (head < tail && visited < 4096) {
+    char guest[192];
+    memcpy(guest, queue[head].path, sizeof guest);
+    ++head;
+    char host[path::kMax];
+    if (path::resolve(guest, true, host) != 0) continue;
+    struct stat st;
+    if (lstat(host, &st) != 0) continue;
+    ++visited;
+    if (st.st_ino == ino) {
+      snprintf(out, out_size, "%s", guest);
+      return true;
+    }
+    if (!S_ISDIR(st.st_mode) || tail >= sizeof queue / sizeof queue[0]) continue;
+    DIR* dir = opendir(host);
+    if (!dir) continue;
+    while (dirent* de = readdir(dir)) {
+      if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
+      if (tail >= sizeof queue / sizeof queue[0]) break;
+      int n = snprintf(queue[tail].path, sizeof queue[tail].path, "%s%s%s", guest,
+                       strcmp(guest, "/") ? "/" : "", de->d_name);
+      if (n > 0 && n < static_cast<int>(sizeof queue[tail].path)) ++tail;
+    }
+    closedir(dir);
+  }
+  return false;
+}
+
+bool fsgetpath_for(int32_t fsid, uint64_t ino, char* out, size_t out_size) {
+  if (const char* s = lookup_inode(fsid, ino)) {
+    snprintf(out, out_size, "%s", s);
+    return true;
+  }
+  if (!scan_for_inode(fsid, ino, out, out_size)) return false;
+  remember_inode(out, fsid, ino);
+  return true;
 }
 
 int32_t volume_dev(const char* host_path) {

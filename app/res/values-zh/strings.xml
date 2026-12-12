@@ -137,9 +137,6 @@
          iOS 的根目录就是本 App 的 files/root，复制即写入。 -->
     <string name="transfer_title">安卓与 iOS 互传文件</string>
     <string name="transfer_detail">浏览 iOS 里的文件，把安卓的文件传进去，或复制到安卓的 Download/iDroid</string>
-    <string name="transfer_root_title">iOS</string>
-    <string name="transfer_root_summary">iDroid 中 iPhone 的文件</string>
-    <string name="transfer_up">上一级</string>
     <string name="transfer_send">传到这里</string>
     <string name="transfer_receive">全部复制到安卓</string>
     <string name="transfer_sent">已传入 iOS：%1$d 个文件</string>
@@ -147,6 +144,18 @@
     <string name="transfer_nothing_new">没有新的文件可复制</string>
     <string name="transfer_failed">复制失败：%1$s</string>
     <string name="transfer_no_picker">无法打开系统文件选择器</string>
+    <string name="transfer_root_title">我的 iPhone</string>
+    <string name="transfer_root_summary">“我的 iPhone”里的文件，iOS 与 Photos 都能看到</string>
+    <string name="transfer_empty">这里还没有文件</string>
+    <string name="transfer_folder">文件夹</string>
+    <string name="transfer_open">打开</string>
+    <string name="transfer_copy_android">复制到安卓</string>
+    <string name="transfer_delete">删除</string>
+    <string name="transfer_delete_confirm">删除“%1$s”？文件夹会连同里面的内容一起删除。</string>
+    <string name="transfer_delete_failed">无法删除 %1$s</string>
+    <string name="transfer_home">回到我的 iPhone</string>
+    <string name="transfer_show_hidden">显示隐藏文件</string>
+    <string name="transfer_hide_hidden">隐藏隐藏文件</string>
 
     <!-- 设置（SettingsActivity），长按 App 图标进入。 -->
     <string name="settings_title">设置</string>

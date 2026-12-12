@@ -55,6 +55,7 @@ bool net_call(int n, const uint64_t* a, Sys* out);
 void net_fd_closed(int fd);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
+bool fsgetpath_for(int32_t fsid, uint64_t ino, char* out, size_t out_size);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -1661,6 +1662,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
       // this way before replacing it atomically).
       if (!known && a[3] == 2) known = mount_point(static_cast<int32_t>(fsid[0]));
+      char found[192];
+      if (!known && fsgetpath_for(static_cast<int32_t>(fsid[0]), a[3], found, sizeof found)) known = found;
       if (!known) {
         ILOG(kMissing, "fsgetpath dev %#x ino %llu", fsid[0], (unsigned long long)a[3]);
         return Sys::fail(d::ENOENT_);
