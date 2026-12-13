@@ -278,21 +278,36 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
                                    (lflags & O_NONBLOCK) != 0));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
-  if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
+  // The host's umask is not the guest's: a file made 0644 came out 0600 and one made 0755
+  // came out 0700, which a caller that compares the mode back (or the next boot, reading it
+  // again) sees as its own request refused. The guest's mode is recorded from what it asked
+  // for, on the file this call made - not on one it opened.
+  // The path, not the fd: the file may have been opened read-only, and the host's
+  // fsetxattr wants a file open for writing.
+  if (fd >= 0 && creating) d::set_guest_mode(host_path, -1, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);
 }
 
-// Whether the caller may reach a file as it is, by the guest's owner and mode of it. The
-// symlink-oriented calls use it where the host call cannot be told not to follow the link,
-// as Android's faccessat cannot. Returns 0 or a Darwin errno.
-int access_guest(const char* host_path, int mode) {
+// Whether the caller may reach a file as it is, by the guest's owner and mode of it. Every
+// access(2) is answered here rather than by the host's own: the host's user is the one user
+// all of the guest is, so the host's answer is the answer for the file's owner whatever the
+// caller is - a program that runs as one of the system's users asking about another's file
+// was told it could write it, and the call that followed was refused. Returns 0 or a Darwin
+// errno.
+int access_guest(const char* host_path, int mode, bool follow) {
   struct stat st;
-  if (lstat(host_path, &st) != 0) return d::err(errno);
-  d::apply_guest_mode(st, host_path, -1, false);
+  if (follow ? stat(host_path, &st) != 0 : lstat(host_path, &st) != 0) return d::err(errno);
+  d::apply_guest_mode(st, host_path, -1, follow);
   const proc::Cred& cr = proc::cred();
-  if (cr.euid == 0) return 0;
+  if (cr.euid == 0) {
+    // The superuser reads and writes anything; it may execute a file only if the file is one
+    // that can be executed at all. A folder is entered by anyone. (XNU's vaccess answers a
+    // non-root caller from the owner, the group and then everyone, and root this way.)
+    if (!S_ISDIR(st.st_mode) && (mode & X_OK) && !(st.st_mode & 0111)) return d::EACCES_;
+    return 0;
+  }
   const int shift = st.st_uid == cr.euid ? 6 : st.st_gid == cr.egid ? 3 : 0;
   const uint32_t bits = (static_cast<uint32_t>(st.st_mode) >> shift) & 7;
   if ((mode & R_OK) && !(bits & 4)) return d::EACCES_;
@@ -1403,8 +1418,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // faccessat with AT_SYMLINK_NOFOLLOW is not the way there: Android's C library refuses
       // that combination with EINVAL, which would fail every such call. The link's own owner
       // and mode are read instead, and the question answered from them.
-      if (nofollow) return Sys::fail(access_guest(hp, amode));
-      return host(access(hp, amode));
+      return Sys::fail(access_guest(hp, amode, !nofollow));
     }
     case B_access_extended: {
       // (accessx_descriptor* entries, size, int* results, uid): descriptors {name offset,
@@ -1431,8 +1445,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
           if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
           if ((mode & W_OK) && d::is_macos_sealed_host_path(hp)) res = d::EROFS_;
-          else if (nofollow) res = access_guest(hp, mode);
-          else res = access(hp, mode) == 0 ? 0 : d::err(errno);
+          else res = access_guest(hp, mode, true);
         }
         if (a[2]) memcpy(gp<uint8_t>(a[2]) + i * 4, &res, 4);
       }
@@ -2082,14 +2095,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           known = cached;
         }
       }
-      // A file the cache has not seen: the volume's own tree is walked for the inode, once,
+      // A file neither table has seen: the volume's own tree is walked for the inode, once,
       // near the bottom of the volume (the containers an app works in are three levels down).
       // Foundation asks for a path by inode before replacing a file in place, and the answer
-      // decides whether the replacement happens at all.
-      char walked[path::kMax];
-      if (!known && find_inode_path(static_cast<int32_t>(fsid[0]), a[3], walked, sizeof walked)) {
-        known = walked;
-      }
+      // decides whether the replacement happens at all. (fsgetpath_for walks a bounded part of
+      // the volume first and the whole of it only after that.)
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
       // this way before replacing it atomically).
       if (!known && a[3] == 2) known = mount_point(static_cast<int32_t>(fsid[0]));
