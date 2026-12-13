@@ -51,10 +51,12 @@ namespace {
 struct FailSlot {
   uint64_t program;  // hash of the program's path
   char name[40];     // and its base name, for the summary
+  char call[24];     // the call's name, which the summary prints as it was given it
   uint32_t num;
   uint32_t err;
   uint32_t count;
 };
+// A power of two: the table is found by a hash and a short probe, not scanned (log_fail).
 constexpr int kFailSlots = 512;
 FailSlot* g_fails = nullptr;
 
@@ -72,11 +74,19 @@ void log_init_fails() {
 }
 
 void log_fail(int num, int err, const char* name, const char* program) {
+  // This runs on the failing call's own thread, in the process that made it: a program that
+  // fails one call in a loop - a provider walking a folder whose entries cannot be stat'ed -
+  // pays for it on every one. It looked at up to all 512 slots to find the entry of a
+  // (program, call, errno), which is 512 loads of shared memory other processes write. The
+  // slot is found by hash now, with a short probe.
   uint64_t prog = program_hash(program);
   uint32_t shown = 0;
   if (g_fails) {
-    for (int i = 0; i < kFailSlots; ++i) {
-      FailSlot& s = g_fails[i];
+    const uint64_t h = prog ^ (static_cast<uint64_t>(static_cast<uint32_t>(num)) << 32) ^
+                       static_cast<uint32_t>(err);
+    const uint32_t start = static_cast<uint32_t>((h * 0x9e3779b97f4a7c15ull) >> 32) & (kFailSlots - 1);
+    for (uint32_t probe = 0; probe < 8; ++probe) {
+      FailSlot& s = g_fails[(start + probe) & (kFailSlots - 1)];
       if (s.count && s.program == prog && static_cast<int>(s.num) == num && static_cast<int>(s.err) == err) {
         shown = s.count++;
         break;
@@ -85,6 +95,7 @@ void log_fail(int num, int err, const char* name, const char* program) {
         s.program = prog;
         const char* base = program ? strrchr(program, '/') : nullptr;
         snprintf(s.name, sizeof s.name, "%s", base ? base + 1 : (program ? program : "?"));
+        snprintf(s.call, sizeof s.call, "%s", name ? name : "?");
         s.num = static_cast<uint32_t>(num);
         s.err = static_cast<uint32_t>(err);
         s.count = 1;
@@ -98,9 +109,11 @@ void log_fail(int num, int err, const char* name, const char* program) {
 void log_fail_summary() {
   if (!g_fails) return;
   logf("ikernel: system calls that returned an error, by program:");
-  for (int i = 0; i < kFailSlots && g_fails[i].count; ++i)
-    logf("  %-28s %-24s errno %-3u %u time(s)", g_fails[i].name, trap::bsd_name(static_cast<int>(g_fails[i].num)),
-         g_fails[i].err, g_fails[i].count);
+  // The slots are hash-ordered, so an empty one is the middle of the table and not its end.
+  for (int i = 0; i < kFailSlots; ++i)
+    if (g_fails[i].count)
+      logf("  %-28s %-24s errno %-3u %u time(s)", g_fails[i].name, g_fails[i].call, g_fails[i].err,
+           g_fails[i].count);
 }
 
 void log_init() {

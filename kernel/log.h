@@ -16,14 +16,16 @@ enum class Log : uint32_t {
   kPath = 1u << 4,     // guest path resolution
   kEnter = 1u << 5,    // every trap at entry (to see calls that block)
   kCaller = 1u << 6,   // with trap: the guest return address of each call
-  kFail = 1u << 8,     // every system call that returns an error, at most a few times each:
-                       // the errno a program's own error message does not name
   kFrames = 1u << 7,   // the display: swaps a second and how long each waited for its picture;
                        // a moving finger's samples a second and how they were spaced
   kFs = 1u << 8,       // the calls that name a file or a directory, with the names in them, and
                        // their result: for a report about files, and small enough to keep for a
                        // whole session (in a boot of iOS they were 1.0% of the trap log's lines,
                        // which at 6-8 MB a second is forty times longer than the trap log)
+  kFail = 1u << 9,     // every system call that returns an error, at most a few times each:
+                       // the errno a program's own error message does not name. (It used to be
+                       // the same bit as the file calls: a mask naming either turned on both,
+                       // so --log fail alone wrote the whole file-call log.)
 };
 
 extern uint32_t g_log_mask;

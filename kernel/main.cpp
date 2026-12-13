@@ -44,7 +44,7 @@ namespace {
 
 void usage() {
   fprintf(stderr,
-          "usage: ikernel --root DIR [--log trap,missing,load,vm,path,fs] [-e KEY=VALUE]... "
+          "usage: ikernel --root DIR [--log all|trap,missing,load,vm,path,fs,fail] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
           "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] "
           "/guest/program [args...]\n");
@@ -53,15 +53,23 @@ void usage() {
 
 uint32_t parse_log(const char* s) {
   uint32_t m = 0;
+  // "all" is every kind at once: the one a switch can name without listing the kinds, and
+  // what the settings' global switch passes. A kind not named here is not an error - a
+  // hand-written mask of an older build may hold a name this one does not.
   struct { const char* n; Log l; } kNames[] = {
       {"trap", Log::kTrap}, {"missing", Log::kMissing}, {"load", Log::kLoad},
       {"vm", Log::kVm}, {"path", Log::kPath}, {"enter", Log::kEnter}, {"caller", Log::kCaller},
       {"frames", Log::kFrames}, {"fs", Log::kFs}, {"fail", Log::kFail}};
   char buf[256];
   snprintf(buf, sizeof buf, "%s", s);
-  for (char* tok = strtok(buf, ","); tok; tok = strtok(nullptr, ","))
+  for (char* tok = strtok(buf, ","); tok; tok = strtok(nullptr, ",")) {
+    if (strcmp(tok, "all") == 0) {
+      for (auto& n : kNames) m |= static_cast<uint32_t>(n.l);
+      continue;
+    }
     for (auto& n : kNames)
       if (strcmp(tok, n.n) == 0) m |= static_cast<uint32_t>(n.l);
+  }
   return m;
 }
 
