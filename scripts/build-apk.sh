@@ -115,7 +115,11 @@ if command -v go >/dev/null; then
   MODS="$(go env GOMODCACHE)"
   mkdir -p "$O/assets"
   {
-    echo "== Go $(go env GOVERSION)"; cat "$(go env GOROOT)/LICENSE"; echo
+    # A distribution's Go need not carry GOROOT/LICENSE (Ubuntu's does not, it keeps
+    # the license in the package's own docs), and a missing one is no reason to lose
+    # the whole package: the notice names where it is.
+    echo "== Go $(go env GOVERSION)"; cat "$(go env GOROOT)/LICENSE" 2>/dev/null ||
+      echo "(GOROOT/LICENSE not in this Go: https://go.dev/LICENSE)"; echo
     go version -m build/android/fwprep | awk '$1 == "dep" { print $2, $3 }' | while read -r mod ver; do
       dir="$MODS/$(echo "$mod" | sed 's/[A-Z]/!&/g' | tr 'A-Z' 'a-z')@$ver"
       lic="$(ls "$dir"/LICENSE* "$dir"/LICENCE* "$dir"/COPYING* "$dir"/UNLICENSE* 2>/dev/null | head -1)"
