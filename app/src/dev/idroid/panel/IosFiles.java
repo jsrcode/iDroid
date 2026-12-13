@@ -339,4 +339,18 @@ final class IosFiles {
             default: return "application/octet-stream";
         }
     }
+
+    /** A name no other file in the directory has, for a new file of that name. */
+    static File free(File dir, String name) {
+        File f = new File(dir, name);
+        if (!f.exists()) return f;
+        String base = name, ext = "";
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) { base = name.substring(0, dot); ext = name.substring(dot); }
+        for (int i = 2; i < 1000; ++i) {
+            f = new File(dir, base + " " + i + ext);
+            if (!f.exists()) return f;
+        }
+        return new File(dir, base + " " + System.currentTimeMillis() + ext);
+    }
 }
