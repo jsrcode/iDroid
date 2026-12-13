@@ -94,22 +94,24 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
   memcpy(pending, guest, plen + 1);
-  // "/.nofollow/" is how the guest's own libraries ask for a path to be taken without its
-  // last component being followed: the Files app hands the file it is deleting to lstat and
-  // rename this way, and ArchiveService opens the folder it compresses this way. It is not a
-  // directory - the guest has none - and the firmware's libc passes the string to the system
-  // call as it stands, so on a device the kernel is what takes it off. Walking it as a
-  // component makes every such path ENOENT, which is just what the deletion and the
-  // compression failed with. Take it off and resolve the rest with the last component not
-  // followed, which is what the prefix asks for; the calls that never follow one anyway -
-  // lstat, rename, unlink - are unaffected. The caller is told as well: leaving the link
-  // alone here is not enough for open(2) and stat(2), which would follow it themselves.
+  // "/.nofollow/" is how the guest's own libraries ask for a path to be taken without
+  // passing through a symbolic link at all: the Files app hands the file it deletes to lstat
+  // and rename this way, and ArchiveService opens the folder it compresses this way. It is
+  // not a directory - the guest has none - and the firmware's libc passes the string to the
+  // system call as it stands, so on a device the kernel is what takes it off. Walking it as
+  // a component makes every such path ENOENT, which is just what the deletion and the
+  // compression failed with. XNU's lookup_check_for_resolve_prefix (vfs_lookup.c) reads it
+  // the same way and sets RESOLVE_NOFOLLOW_ANY, so a link that the lookup would follow is
+  // ELOOP there and here: in the middle of the path, or last when the caller follows one.
+  // A caller that never follows its last component - lstat, rename, unlink - still gets the
+  // link itself, as it would from XNU, and open(2) is told not to follow one either.
   static constexpr char kNoFollow[] = "/.nofollow/";
+  // The prefix is "/.nofollow/" of itself as well, which XNU takes too (it asks for len
+  // >= sizeof "/.nofollow/" and leaves the slash after it to resolve: the root).
   bool prefixed = false;
-  if (plen > sizeof kNoFollow - 1 && !memcmp(pending, kNoFollow, sizeof kNoFollow - 1)) {
+  if (plen >= sizeof kNoFollow - 1 && !memcmp(pending, kNoFollow, sizeof kNoFollow - 1)) {
     memmove(pending + 1, pending + sizeof kNoFollow - 1, plen - (sizeof kNoFollow - 1) + 1);
     pending[0] = '/';
-    follow_last = false;
     prefixed = true;
     if (nofollow) *nofollow = true;
   }
@@ -153,9 +155,8 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
     if (lstat(tmp, &st) != 0 || !S_ISLNK(st.st_mode)) continue;
-    // A lookup that may not pass through a link at all stops at the first one it meets in
-    // the middle of the path, the way XNU's namei answers FSOPT_NOFOLLOW_ANY; a path under
-    // "/.nofollow/" passes through none.
+    // A lookup that may not pass through a link at all stops at the first one it meets,
+    // the way XNU's namei answers FSOPT_NOFOLLOW_ANY (and the /.nofollow/ prefix above).
     if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
     ssize_t ln = readlink(tmp, link, sizeof link - 1);
     if (ln <= 0) continue;
