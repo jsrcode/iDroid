@@ -76,8 +76,8 @@ Two deviations from XNU, both without an equivalent in Linux:
   the request is answered, where XNU refuses the whole list. A caller asking only for one of
   those gets a result without it rather than `EINVAL`.
 
-Still unimplemented: `searchfs(2)` and `getdirentriesattr(2)`, both `ENOSYS` (the first is what
-Spotlight's indexer asks for, the second a bulk directory listing).
+Still unimplemented: `searchfs(2)`, `ENOSYS` (it is what Spotlight's indexer asks for).
+`getdirentriesattr(2)`, the bulk listing that came before `getattrlistbulk`, is answered now.
 
 ### The second round: what the device's log could not say
 
@@ -186,18 +186,24 @@ Files app had become slow to open a folder. Both are in the code:
   folder it lists (`Library/FileProvider/File Provider Storage/.Trash`) has always been there,
   and a delete moves the entry into it: the writing side works. What fails is the reading side -
   the provider's enumeration of that folder yields no item, and a provider that cannot list its
-  trash shows "content unavailable" rather than an empty list. Not diagnosed yet. The two file
-  calls still answered `ENOSYS` are `getdirentriesattr` (222) and `searchfs` (225); the
-  attributes a CoreSpotlight/DesktopServices `getattrlistbulk` asks for are packed
-  (`ATTR_CMN_GEN_COUNT` and `ATTR_CMN_DOCUMENT_ID` come back 0), so a caller that needs a
-  non-zero document id is another candidate. `--log fail` now names a failing call where it
+  trash shows "content unavailable" rather than an empty list. Not diagnosed yet. The one file
+  call still answered `ENOSYS` is `searchfs` (225) - `getdirentriesattr` (222), the other, is
+  answered now, as XNU's `getattrlist` contract packs it: one group per entry, its own length in
+  front, and 1 from the call once the last entry of the folder has been returned. Another
+  candidate is left: the attributes a CoreSpotlight/DesktopServices `getattrlistbulk` asks for
+  are packed, but `ATTR_CMN_GEN_COUNT` and `ATTR_CMN_DOCUMENT_ID` come back 0, and a caller that
+  needs a non-zero document id would see the same. `--log fail` now names a failing call where it
   used to be silent, which is what this needs next.
 - **Decompression now reports `100078`,** which is not a Darwin errno (those stop at 106) and
   not a POSIX one: it is a framework error the Files app's ArchiveService returns, and the
   domain string beside it is what names it. Until it is decoded, what the kernel can say is the
   call underneath it - which `--log fail` and `--log fs` now record.
 
-**Not confirmed on a device**: none of this round was run on the phone it was reported from.
+**Tested on a device**: vivo X300 Pro (Android 16, API 36) - compression works, decompression of a
+single file works, anything with a folder in it still fails.
+
+**Not confirmed on a device**: the rest of this round - the permission, umask, `access`, listing
+and log changes above - was not run on the phone these were reported from.
 ## Moving files between Android and iOS
 
 iOS's root is the app's `files/root`, so no protocol is needed to move a file across: one
