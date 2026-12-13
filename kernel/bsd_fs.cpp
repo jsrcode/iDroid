@@ -850,6 +850,11 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 // Files app's zip of a folder is written that way).
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
   record_inode_path(fsid, ino, guest_path);
+  // Both tables: this process's small cache, and the one in the shared arena that every
+  // process reads. The id a listing returned is named again by another process - the
+  // provider packs the folder, the app opens the entry - and a table of one process's own
+  // leaves the other to walk the volume for it.
+  remember_inode(guest_path, fsid, ino);
 }
 
 // A last resort for fsgetpath: walk the volume's tree for the inode. The file it is asked
