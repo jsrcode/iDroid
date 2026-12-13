@@ -17,6 +17,8 @@
 #include "proc.h"
 #include "vm.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
+
 namespace idroid::trap {
 namespace {
 
@@ -230,6 +232,9 @@ void dispatch(ucontext_t* uc) {
     return;
   }
   Sys r = bsd(c, n, a);
+  // A failed call, recorded whatever --log says: the log of a boot that did not ask for it
+  // still names every call that failed and the program it failed in.
+  if (r.err) log_fail(n, r.err, bsd_name(n), g_exe_path);
   // The mask first: fs_call is a scan of the table, and it is asked for every BSD call of the
   // system, most of which are not file calls at all. With the mask off - which is every boot
   // that did not ask for it - the table is not looked at.

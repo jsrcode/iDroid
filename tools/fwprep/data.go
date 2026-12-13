@@ -31,14 +31,61 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	}
 	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
 		"containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches", "mobile/Media",
+		// The installer's inbox (guest/installer), and where the transfer screen puts files that
+		// iOS's own lists show.
+		"mobile/Media/iDroidInbox", "mobile/Media/iDroidOutbox",
+		// What the Files app and the local file provider walk: "On My iPhone" is a provider
+		// over these, and one of them missing leaves its lists refusing to load ("content
+		// unavailable") instead of empty.
+		"mobile/Library/Mobile Documents", "mobile/Library/Mobile Documents/com~apple~CloudDocs",
+		"mobile/Library/Application Support/FileProvider", "mobile/Containers/Data/Application",
+		"mobile/Containers/Shared/AppGroup",
+		// The local provider's own storage, which "On My iPhone" is a provider over, and the
+		// trash a delete out of it goes through.
+		"mobile/Library/FileProvider", "mobile/Library/FileProvider/File Provider Storage",
+		"mobile/Library/FileProvider/.Trash",
+		// Where a delete puts a file before it is gone for good: Files' "Recently
+		// Deleted" lists what is in these, and a delete with nowhere to put it fails.
+		"mobile/Library/Mobile Documents/.Trash", "mobile/Media/.Trash", "mobile/.Trash",
 		"root/Library/Preferences", "root/Library/Caches", "db/timezone", "run/lockdown", "logs/CrashReporter",
+		// /private/tmp is the real one /tmp links to, and where a guest process's TMPDIR
+		// (TMPDIR=/tmp/, kernel/main.cpp) and NSTemporaryDirectory() land. A missing one is
+		// "no such file or directory" from every operation that stages a file first: copying
+		// in the Files app, compressing, deleting to the trash, Quick Look, share sheets.
+		"mobile/Library/Caches/com.apple.DocumentManager",
 		"installd/Library/Caches", "keybags"} {
 		if err := os.MkdirAll(filepath.Join(v, d), 0o755); err != nil {
 			return err
 		}
 	}
-	if err := os.Chmod(filepath.Join(v, "tmp"), 0o777|os.ModeSticky); err != nil {
-		return err
+	for _, d := range []string{filepath.Join(v, "tmp"), filepath.Join(root, "private/tmp"), filepath.Join(root, "private/var/tmp")} {
+		if err := os.MkdirAll(d, 0o777); err != nil {
+			return err
+		}
+		if err := os.Chmod(d, 0o777|os.ModeSticky); err != nil {
+			return err
+		}
+	}
+	// The firmlinks a device has in its root: /var, /tmp and /etc are symbolic links into
+	// /private. path::resolve expands a link's absolute target inside the root, so these stay
+	// in the guest. Without them /var/root (HOME) and /tmp (TMPDIR) do not exist.
+	for link, target := range map[string]string{"var": "private/var", "tmp": "private/tmp", "etc": "private/etc"} {
+		p := filepath.Join(root, link)
+		if fi, err := os.Lstat(p); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				if t, err := os.Readlink(p); err == nil && t == target {
+					continue
+				}
+			}
+			// A real directory the firmware shipped (an empty /var, say) gives way to the
+			// link; one with something in it is left alone, so nothing of it is lost.
+			if err := os.Remove(p); err != nil {
+				continue
+			}
+		}
+		if err := os.Symlink(target, p); err != nil && !os.IsExist(err) {
+			return err
+		}
 	}
 	if err := os.Chmod(filepath.Join(v, "keybags"), 0o700); err != nil {
 		return err

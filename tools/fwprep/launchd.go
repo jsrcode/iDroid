@@ -122,8 +122,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.modelcatalogd",
 	"com.apple.modelmanagerd",
 	"com.apple.visualintelligenced",
-	"com.apple.spotlightknowledged",
-	"com.apple.spotlightknowledged.updater",
 	"com.apple.parsecd",
 	"com.apple.triald",
 	"com.apple.fitcore",
@@ -228,12 +226,12 @@ var launchdDisabledLabels = []string{
 	"com.apple.pfd",
 	"com.apple.mediaanalysisd",
 
-	// Widgets / Spotlight / Accessibility / Background indexers.
-	"com.apple.searchd",
+	// Widgets / Accessibility / Background indexers. Spotlight's own daemons are not here:
+	// searchd, corespotlightservice and spotlight.IndexAgent build the index the Files app's
+	// Recents list and Spotlight search read; with none of them running that list is not
+	// empty but unavailable ("content unavailable").
 	"com.apple.AccessibilityUIServer",
 	"com.apple.accessibility.axassetsd",
-	"com.apple.corespotlightservice",
-	"com.apple.spotlight.IndexAgent",
 	"com.apple.siriappintentsd",
 	"com.apple.remoteappintentsd",
 	"com.apple.contacts.postersyncd",
@@ -303,6 +301,12 @@ var launchdReenabledLabels = []string{
 	"com.apple.photoanalysisd",
 	"com.apple.siriactionsd",
 	"com.apple.linkd",
+	// Spotlight's indexers. The Files app's Recents list and its search are answers out of
+	// the index they build, and a provider with no index answers "content unavailable"
+	// rather than an empty list: Recently Deleted and Recents were both that.
+	"com.apple.searchd",
+	"com.apple.corespotlightservice",
+	"com.apple.spotlight.IndexAgent",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -326,6 +330,18 @@ var launchdDisabledAppExtensions = []string{}
 //	(issue #342, a Xiaomi 15 and a Galaxy S23 Ultra with the same twelve traps).
 var launchdEagerLabels = map[string]bool{
 	"com.apple.chronod": true,
+	// The Files app's own daemons. Its lists are built by fileproviderd over the local
+	// provider, a copy in or out goes through filecoordinationd, and a preview or a
+	// thumbnail through quicklookd: each is asked for by Mach service at the moment a list
+	// opens, and a launchd that must start it then answers the client's first message too
+	// late for it to stay connected.
+	"com.apple.fileproviderd":     true,
+	"com.apple.filecoordinationd": true,
+	"com.apple.quicklookd":        true,
+	// The index behind Recents and the Files app's search.
+	"com.apple.searchd":              true,
+	"com.apple.corespotlightservice": true,
+	"com.apple.spotlight.IndexAgent": true,
 }
 
 // Core system daemons whose launchd.plist definitions stay completely untouched (eager

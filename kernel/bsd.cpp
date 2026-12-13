@@ -65,6 +65,7 @@ const char* mount_point(int32_t fsid);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
 bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+bool fsgetpath_for(int32_t fsid, uint64_t ino, char* out, size_t out_size);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -309,6 +310,7 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
     disk_stat(&st, raw, rdev);
     d::stat_from_linux(st, gp<d::stat64_>(out));
     gp<d::stat64_>(out)->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
+    if (int32_t dev = volume_dev(host_path); dev >= 0) gp<d::stat64_>(out)->dev = dev;
     return Sys::ok();
   }
   if (r != 0 && errno == ENOENT && !strcmp(host_path, torch::kDevice)) {
@@ -2072,8 +2074,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
       // this way before replacing it atomically).
       if (!known && a[3] == 2) known = mount_point(static_cast<int32_t>(fsid[0]));
+      char found[192];
+      if (!known && fsgetpath_for(static_cast<int32_t>(fsid[0]), a[3], found, sizeof found)) known = found;
       if (!known) {
-        ILOG(kMissing, "fsgetpath dev %#x ino %llu", fsid[0], (unsigned long long)a[3]);
+        // The id, the volume and the program: without them the log cannot say which
+        // listing's ids went unresolved, and every such miss is an operation the guest
+        // reports as "file not found" (-43, fnfErr).
+        ILOG(kMissing, "fsgetpath %#x/%llu: no path in %s", fsid[0], (unsigned long long)a[3], g_exe_path);
         return Sys::fail(d::ENOENT_);
       }
       size_t len = strlen(known) + 1;

@@ -39,6 +39,7 @@ final class LogShare {
 
     /** Writes the archive (on a thread of the caller's: it reads megabytes) and returns it. */
     static File collect(Context c) throws IOException {
+        dump(c);  // ikernel writes what its system calls have failed with before the log is read
         File dir = LogProvider.dir(c);
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no " + dir);
         File[] old = dir.listFiles();
@@ -112,6 +113,39 @@ final class LogShare {
             s.append("  ").append(f.getName()).append(f.isDirectory() ? "/"
                     : "  " + f.length() + " bytes  " + time.format(new Date(f.lastModified()))).append('\n');
         return s.toString();
+    }
+
+    /**
+     * Asks ikernel for a state dump before the log is read: SIGPWR (30), which its own
+     * handler takes - the signal 'adb shell kill -30 PID' sends - and answers by writing,
+     * for each program and system call, the errno it failed with and how often. A program's
+     * own error text names the operation, not the cause ("-43", "no such file or
+     * directory"), so this is where the cause is.
+     */
+    private static void dump(Context c) {
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return;
+        int uid = android.os.Process.myUid(), self = android.os.Process.myPid();
+        for (File e : entries) {
+            int pid;
+            try {
+                pid = Integer.parseInt(e.getName());
+            } catch (NumberFormatException x) {
+                continue;
+            }
+            if (pid == self) continue;
+            try {
+                if (android.system.Os.stat(e.getPath()).st_uid != uid) continue;
+                if (!android.system.Os.readlink("/proc/" + pid + "/exe").endsWith("/libikernel.so")) continue;
+                android.system.Os.kill(pid, 30);
+                Thread.sleep(1500);  // the dump writes its lines before the file is read
+            } catch (android.system.ErrnoException x) {
+                // not ours, or gone
+            } catch (InterruptedException x) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     private static void text(ZipOutputStream out, String name, String text) throws IOException {
