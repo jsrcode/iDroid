@@ -79,6 +79,17 @@ the app, puts the bundle into the root, and boots iOS with the options
 outside the app's sandbox; the frames reach the app's window through the same relay,
 which here only connects.
 
+The three programs of a release already out can be packaged in place of the ones these
+sources build: unpack that release's into `build/gpu-official/lib/arm64-v8a`
+(`unzip -o OLD.apk 'lib/arm64-v8a/libgpuhost.so' 'lib/arm64-v8a/libreims_vgpu*.so' -d
+build/gpu-official`), and `build-apk.sh` copies all three into the package as they stand, saying
+which it took. All three or none: a package must not be half of one release and half of
+another, and the first file is what says the set was unpacked - take the directory away to
+package what these sources build again. The Metal bundle and Turnip still come from
+`build/gpu`: they are assets and a driver, not programs. That is how a build carries a released
+GPU unchanged while ikernel and the app are the things that changed - a fault in the kernel or
+the app is chased this way, with the GPU's own sources out of it.
+
 Where the device's own driver is below the floor and the package carries Turnip
 (`scripts/build-gpu.sh driver`: Mesa's driver for the Adreno 6xx and 7xx, libadrenotools'
 hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host

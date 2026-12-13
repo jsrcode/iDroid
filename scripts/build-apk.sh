@@ -45,11 +45,33 @@ CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1
 # host, its library and the library's compile helper, programs named as libraries like
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
 # the app puts into the root (app/src/.../Gpu.java).
-if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.bundle ] || [ -d build/gpu/bundle-mac/reims-graphics.bundle ]; }; then
+#
+# A release's own three programs can be packaged in place of the ones these sources build:
+# unpacked into build/gpu-official/lib/arm64-v8a (unzip -o OLD.apk
+# 'lib/arm64-v8a/libgpuhost.so' 'lib/arm64-v8a/libreims_vgpu*.so' -d build/gpu-official),
+# they are all three copied as they stand. That is how a build is made to carry a released
+# GPU unchanged - the one known to run on the phone - while ikernel and the app are the
+# things that changed. All three or none: half of one release and half of another is not a
+# package to hand anyone, and the first file is the sign that the set was unpacked. Remove
+# the directory to package what these sources build again. The Metal bundle and the driver
+# below are assets and a driver, not programs, and always come from build/gpu.
+RELEASE=build/gpu-official/lib/arm64-v8a
+GPU_PROGRAMS=""
+if [ -f "$RELEASE/libgpuhost.so" ]; then
+  for p in libgpuhost.so libreims_vgpu.so libreims_vgpu_compile.so; do
+    [ -f "$RELEASE/$p" ] || { echo "build-apk.sh: $RELEASE has no $p: unpack all three" >&2; exit 1; }
+    cp "$RELEASE/$p" "$O/lib/arm64-v8a/$p"
+  done
+  GPU_PROGRAMS="$RELEASE"
+elif [ -f build/gpu/host/bin/gpu-host ]; then
   STRIP="$(dirname "$CC")/llvm-strip"
   "$STRIP" -o "$O/lib/arm64-v8a/libgpuhost.so" build/gpu/host/bin/gpu-host
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu.so" build/gpu/host/lib/libreims_vgpu.so
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
+  GPU_PROGRAMS="build/gpu"
+fi
+if [ -n "$GPU_PROGRAMS" ] && { [ -d build/gpu/bundle/reims-graphics.bundle ] || [ -d build/gpu/bundle-mac/reims-graphics.bundle ]; }; then
+  echo "build-apk.sh: the GPU's programs are the ones in $GPU_PROGRAMS"
   GPU_ASSETS=""
   if [ -d build/gpu/bundle/reims-graphics.bundle ]; then
     mkdir -p "$O/assets/gpu"
@@ -80,7 +102,7 @@ if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.
     echo "build-apk.sh: no build/gpu/driver: no Turnip where the device's driver is below the floor"
   fi
 else
-  echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
+  echo "build-apk.sh: no GPU programs (build/gpu-official or build/gpu) or no Metal bundle: the app will draw on the CPU"
 fi
 # The firmware's preparation on the device (tools/fwprep, Go with cgo for LZFSE): what the
 # app's first-run guide runs after the download (app/src/.../FirmwareInstall.java).
