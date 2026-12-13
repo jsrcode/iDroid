@@ -1798,6 +1798,97 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(count);
       return true;
     }
+    case B_getdirentriesattr: {
+      // (fd, alist, buf, size, countp, basep, newstatep, options): the bulk listing that came
+      // before getattrlistbulk, and that some of the system's own tools still ask for. Every
+      // entry is one getattrlist group - its own u32 length in front, then the fixed attributes
+      // and the variable data they point at - and the groups follow one another with nothing
+      // between them, so a caller steps through them by that length. count is read and written:
+      // the number of entries it may return, then the number it did. The result is XNU's: 1
+      // once the last entry of the directory has been returned, 0 while more remain.
+      uint32_t al[6];
+      if (!copy_in(al, a[1], sizeof al)) { *out = Sys::fail(d::EFAULT_); return true; }
+      // bitmapcount is the low half of the first word (a u_short, the reserved half beside
+      // it); XNU compares that field alone.
+      if ((al[0] & 0xFFFFu) != 5) { *out = Sys::fail(d::EINVAL_); return true; }  // ATTR_BIT_MAP_COUNT
+      if (al[2]) { *out = Sys::fail(d::EINVAL_); return true; }  // no volume attributes here
+      uint32_t want = 0;
+      if (!copy_in(&want, a[4], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      int dfd = static_cast<int>(a[0]);
+      int fl = fcntl(dfd, F_GETFL);
+      if (fl < 0 || (fl & O_ACCMODE) == O_WRONLY) { *out = Sys::fail(d::EBADF_); return true; }
+      char dir_guest[path::kMax], dir_host[path::kMax];
+      if ((e = fd_guest_path(dfd, dir_guest))) { *out = Sys::fail(e); return true; }
+      struct stat dst;
+      if (fstat(dfd, &dst) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      if (!S_ISDIR(dst.st_mode)) { *out = Sys::fail(d::EINVAL_); return true; }
+      path::resolve(dir_guest, true, dir_host);
+      // A value that changes when the folder does: this has no volume-wide change counter, and
+      // the folder's own times and size are what a caller compares between calls to tell that
+      // its iteration has been overtaken.
+      uint32_t newstate = static_cast<uint32_t>(dst.st_mtim.tv_sec ^ dst.st_ctim.tv_sec ^
+                                                static_cast<uint64_t>(dst.st_mtim.tv_nsec) ^
+                                                static_cast<uint64_t>(dst.st_ctim.tv_nsec) ^
+                                                static_cast<uint64_t>(dst.st_size));
+      // The offset the buffer starts at is what basep reports, as getdirentries reports its own
+      // block: seeking back to it reads the same entries again.
+      off_t base = lseek(dfd, 0, SEEK_CUR);
+      if (base < 0) base = 0;
+      uint64_t used = 0;
+      uint32_t count = 0;
+      bool at_end = false;
+      uint8_t dbuf[4096];
+      while (count < want) {
+        off_t pos = lseek(dfd, 0, SEEK_CUR);
+        long nb = syscall(SYS_getdents64, dfd, dbuf, sizeof dbuf);
+        if (nb <= 0) { at_end = true; break; }
+        bool full = false;
+        for (long i = 0; i < nb;) {
+          auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
+          i += de->d_reclen;
+          if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
+          char ch[path::kMax], cg[path::kMax];
+          snprintf(ch, sizeof ch, "%s/%s", dir_host, de->d_name);
+          snprintf(cg, sizeof cg, "%s/%s", strcmp(dir_guest, "/") ? dir_guest : "", de->d_name);
+          // Built aside, as getattrlistbulk does: an entry goes in whole or not at all, since a
+          // group cut off by the end of the buffer would be a length its caller cannot trust.
+          alignas(8) uint8_t rec[8192];
+          // FSOPT_REPORT_FULLSIZE: a group that does not fit still reports the length it needs,
+          // so that it is passed over here rather than handed on cut short.
+          Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
+                                 1 /*NOFOLLOW*/ | 0x4 /*REPORT_FULLSIZE*/ |
+                                     (a[7] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
+          uint32_t len = 0;
+          memcpy(&len, rec, 4);
+          // Gone between the read and the stat, or a list that made getattrlist fail: the entry
+          // is passed over, as a listing does, so that the next one can be answered.
+          if (r.err || len < 4 || len > sizeof rec - 8) { pos = de->d_off; continue; }
+          if (used + len > a[3]) {
+            // It does not fit. When nothing has gone in yet this call, stopping here would
+            // return no entry and the same offset for ever: that one is passed over, and the
+            // buffer's end stops the call only once it holds something.
+            if (!used) { pos = de->d_off; continue; }
+            full = true;
+            break;
+          }
+          memcpy(gp<uint8_t>(a[2] + used), rec, len);
+          used += len;
+          ++count;
+          pos = de->d_off;
+          if (count == want) { full = true; break; }
+        }
+        lseek(dfd, pos, SEEK_SET);
+        if (full) break;
+      }
+      ILOG(kFs, "  getdirentriesattr %s from %lld: %u of %u entries, %llu bytes, end %d", dir_guest,
+           static_cast<long long>(base), count, want, static_cast<unsigned long long>(used), at_end ? 1 : 0);
+      if (!copy_out(a[4], &count, 4) || !copy_out(a[5], &base, 8) || !copy_out(a[6], &newstate, 4)) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      *out = Sys::ok(at_end ? 1 : 0);
+      return true;
+    }
     case B_getxattr: case B_fgetxattr: {
       // (path|fd, name, value, size, position, options)
       char nm[256];
