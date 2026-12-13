@@ -193,8 +193,10 @@ Files app had become slow to open a folder. Both are in the code:
   front, and 1 from the call once the last entry of the folder has been returned. Another
   candidate is left: the attributes a CoreSpotlight/DesktopServices `getattrlistbulk` asks for
   are packed, but `ATTR_CMN_GEN_COUNT` and `ATTR_CMN_DOCUMENT_ID` come back 0, and a caller that
-  needs a non-zero document id would see the same. `--log fail` now names a failing call where it
-  used to be silent, which is what this needs next.
+  needs a non-zero document id would see the same. A failing call's line now carries the path it
+  was given as well as its name, in every boot and without `--log`, so the next collection says
+  which names the provider was refused - and the boot also says at its top which log kinds were
+  on, where a log with none looked like a boot in which no file call failed.
 - **Decompression now reports `100078`,** which is not a Darwin errno (those stop at 106) and
   not a POSIX one: it is a framework error the Files app's ArchiveService returns, and the
   domain string beside it is what names it. Until it is decoded, what the kernel can say is the
@@ -238,9 +240,10 @@ What the same log says about **Recently Deleted** is a lead and not a diagnosis:
 program (fileproviderd) failed `getattrlist` (220) with `ENOTDIR` (20) eight times, and
 `stat64` (338) with `ENOTDIR` 148 times in SpringBoard. `ENOTDIR` is what a lookup answers when
 a component of the path is not a folder, so either the provider asked beneath something that is
-not one, or the folder it walks is not the one it thinks. The paths are not in this log
-(`--log fs` prints them, and a collection's words would have had to name them); a collection
-that asks for `--log fs` narrows it to the path.
+not one, or the folder it walks is not the one it thinks. The paths are not in this log: it was
+kept by (program, call, errno) alone, which named no name. The next collection has them without
+being asked for - the failure line carries the path of a file call now, `--log fs` or not - and
+the paths of the `ENOTDIR` failures are what the diagnosis stands on.
 
 **Tested on a device**: no - this round is read out of the log of the boot that reported the two
 faults, and the calls are answered from XNU's own table. What the device has to say about them
