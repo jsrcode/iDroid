@@ -66,6 +66,17 @@ constexpr FsCall kFsCalls[] = {
     {gen::B_symlinkat, 0, 2},      {gen::B_readlink, 0, -1},
     {gen::B_readlinkat, 1, -1},    {gen::B_getattrlistat, 1, -1},
     {gen::B_setattrlistat, 1, -1},
+    // The *_extended forms of the calls around them: the owner, the attributes or the ACL
+    // they carry are not acted on here, but each is a file call like its plain form and its
+    // name belongs in the log. A call given a descriptor instead of a name has none to print
+    // (-1), as fchmod and access have not. umask_extended is left out: its first argument is
+    // the mask, not a path.
+    {gen::B_open_extended, 0, -1},    {gen::B_stat_extended, 0, -1},
+    {gen::B_lstat_extended, 0, -1},   {gen::B_fstat_extended, -1, -1},
+    {gen::B_chmod_extended, 0, -1},   {gen::B_fchmod_extended, -1, -1},
+    {gen::B_mkfifo_extended, 0, -1},  {gen::B_mkdir_extended, 0, -1},
+    // access_extended is not here: its first argument is an array of accessx_descriptors,
+    // whose names are behind offsets in it, so there is no single name to print.
     {gen::B_getxattr, 0, -1},      {gen::B_setxattr, 0, -1},
     {gen::B_removexattr, 0, -1},   {gen::B_getattrlist, 0, -1},
     {gen::B_setattrlist, 0, -1},   {gen::B_getattrlistbulk, -1, -1},

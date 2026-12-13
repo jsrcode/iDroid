@@ -186,9 +186,10 @@ Files app had become slow to open a folder. Both are in the code:
   folder it lists (`Library/FileProvider/File Provider Storage/.Trash`) has always been there,
   and a delete moves the entry into it: the writing side works. What fails is the reading side -
   the provider's enumeration of that folder yields no item, and a provider that cannot list its
-  trash shows "content unavailable" rather than an empty list. Not diagnosed yet. The one file
-  call still answered `ENOSYS` is `searchfs` (225) - `getdirentriesattr` (222), the other, is
-  answered now, as XNU's `getattrlist` contract packs it: one group per entry, its own length in
+  trash shows "content unavailable" rather than an empty list. Not diagnosed yet. `searchfs`
+  (225) is the one file call still answered `ENOSYS`; the `*_extended` forms that were (the
+  fifth round, below) are answered now. `getdirentriesattr` (222), also once `ENOSYS`, is
+  answered as XNU's `getattrlist` contract packs it: one group per entry, its own length in
   front, and 1 from the call once the last entry of the folder has been returned. Another
   candidate is left: the attributes a CoreSpotlight/DesktopServices `getattrlistbulk` asks for
   are packed, but `ATTR_CMN_GEN_COUNT` and `ATTR_CMN_DOCUMENT_ID` come back 0, and a caller that
@@ -204,6 +205,47 @@ single file works, anything with a folder in it still fails.
 
 **Not confirmed on a device**: the rest of this round - the permission, umask, `access`, listing
 and log changes above - was not run on the phone these were reported from.
+
+### The fifth round: the folder a decompression could not make
+
+The log of the boot that reported both faults is the first kept by failing call rather than by
+kind, so it holds the answer of every call that failed and the program it failed in, exactly in
+its counts while the lines are at most three per (program, call, errno). It named three faults
+in the code, none of them in the GPU:
+
+- **`mkdir_extended` (292) was answered `ENOSYS`, and a folder in an archive needs it.** XNU's
+  `syscalls.master` lists it beside `mkdir` as `mkdir_extended(path, mode, attrlist *, acl *,
+  extended_state *)`: `mkdir(2)` with the initial attributes and the ACL the new folder is to
+  carry. ikernel had no case for it, so it reached the dispatcher's `default` and came back
+  `ENOSYS` - never a legitimate answer for a call the guest makes. ArchiveService asked for it,
+  then made the same folder with `mkdir` (136), which answered `EEXIST` (17): that fallback is
+  why an archive of one file unpacks and one with a folder in it does not. It is `mkdir(2)`'s
+  answer now, the attributes and the ACL not acted on, as `open_extended` and
+  `chmod_extended` already did not act on theirs.
+- **Every other `*_extended` form had no case either**, and each was `ENOSYS` where a guest
+  asked for it: `umask_extended` (278), `stat_extended` (279), `lstat_extended` (280),
+  `fstat_extended` (281), `fchmod_extended` (283) and `mkfifo_extended` (291). Each answers as
+  its plain form does now, and each of the ones that takes a path is named in the `--log fs`
+  table, so a failing one prints the name it was given. `open_extended` (277) was the only one
+  of the ten answered before this.
+- **`unlink` of a directory answered `EISDIR` (21).** Linux's `unlink(2)` refuses a directory
+  with `EISDIR`; XNU's answers `EPERM`, and a caller that means to remove the folder is sent on
+  by `EPERM` to `rmdir`, where `EISDIR` reads as a fault. ArchiveService, unpacking over a
+  folder that was already there, was given `EISDIR` twice and stopped there. `unlink` and
+  `unlinkat` without `AT_REMOVEDIR` answer `EPERM` for a directory now.
+
+What the same log says about **Recently Deleted** is a lead and not a diagnosis: the provider's
+program (fileproviderd) failed `getattrlist` (220) with `ENOTDIR` (20) eight times, and
+`stat64` (338) with `ENOTDIR` 148 times in SpringBoard. `ENOTDIR` is what a lookup answers when
+a component of the path is not a folder, so either the provider asked beneath something that is
+not one, or the folder it walks is not the one it thinks. The paths are not in this log
+(`--log fs` prints them, and a collection's words would have had to name them); a collection
+that asks for `--log fs` narrows it to the path.
+
+**Tested on a device**: no - this round is read out of the log of the boot that reported the two
+faults, and the calls are answered from XNU's own table. What the device has to say about them
+is the next report.
+
 ## Moving files between Android and iOS
 
 iOS's root is the app's `files/root`, so no protocol is needed to move a file across: one

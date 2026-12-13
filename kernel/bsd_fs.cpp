@@ -1215,7 +1215,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
     }
-    case B_mkdir: case B_mkdirat: {
+    case B_mkdir: case B_mkdirat: case B_mkdir_extended: {
+      // mkdir_extended(path, mode, attrlist*, acl*, extended_state*) is mkdir(2) with the
+      // attributes and the ACL a new folder is to carry. A folder here takes its creator's
+      // owner and keeps the mode it was asked for, through darwin's own records, and carries
+      // no ACL, so neither of those is acted on - as open_extended and chmod_extended do not
+      // act on theirs. It was answered ENOSYS, which is never a legitimate answer for a call
+      // the guest makes: the Files app's ArchiveService, unpacking an archive with a folder
+      // in it, asked for a folder this way and was told the call does not exist.
       bool isat = n == B_mkdirat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
@@ -1327,6 +1334,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool rmd = isat && (a[2] & d::AT_REMOVEDIR_);
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = host(rmd ? rmdir(hp) : path::unlink_file(hp));
+      // A directory is not unlink(2)'s to remove, and XNU answers EPERM where Linux answers
+      // EISDIR: what the caller does with the answer differs, and the Files app's
+      // ArchiveService was told EISDIR where a caller is sent on to rmdir by EPERM.
+      if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -1371,6 +1382,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int r = 0;
       if (static_cast<int32_t>(a[3]) != -1)
         r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[3]), !nofollow);
+      *out = r ? Sys::fail(r) : Sys::ok();
+      return true;
+    }
+    case B_fchmod_extended: {
+      // (fd, uid, gid, mode, xsecurity): chmod_extended's, on a descriptor, -1 leaving an id
+      // or the mode alone. The owner is not acted on and there is no ACL, as there.
+      int r = 0;
+      if (static_cast<int32_t>(a[3]) != -1)
+        r = d::set_guest_mode(nullptr, static_cast<int>(a[0]), static_cast<uint32_t>(a[3]));
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
@@ -1578,8 +1598,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_flock: *out = host(flock(static_cast<int>(a[0]), static_cast<int>(a[1]))); return true;
     case B_getdtablesize: *out = Sys::ok(1000); return true;
-    case B_umask: *out = Sys::ok(umask(static_cast<mode_t>(a[0]))); return true;
-    case B_mkfifo: {
+    // umask_extended(newmask, attrlist*): the attributes the mask is to carry are not kept,
+    // and the answer is the mask it replaced, as umask(2)'s is. (Two arguments, where the
+    // calls below take five: the counts and the names are XNU's syscalls.master, through
+    // kernel/gen/trap_names.inc.)
+    case B_umask: case B_umask_extended: *out = Sys::ok(umask(static_cast<mode_t>(a[0]))); return true;
+    // mkfifo_extended(path, mode, attrlist*, acl*, extended_state*): the FIFO is mkfifo(2)'s
+    // below, the attributes and the ACL not kept, as they are not for a folder.
+    case B_mkfifo: case B_mkfifo_extended: {
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       // The host's umask would take its bits off the mode asked for, and a FIFO keeps no

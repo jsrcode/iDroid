@@ -1373,20 +1373,26 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       return Sys::ok();
     }
-    case B_stat64: case B_lstat64: case B_stat64_extended: case B_lstat64_extended: {
+    // stat_extended/lstat_extended are the same call with the ACL: on arm64 the inode is
+    // always 64 bits, so XNU's stat is stat64 and the two take the same arguments.
+    case B_stat64: case B_lstat64: case B_stat64_extended: case B_lstat64_extended:
+    case B_stat_extended: case B_lstat_extended: {
       // _extended: (path, stat*, xsecurity*, size_t* xsecurity_size) also gives the
       // file's ACL. No file here has one: its size comes back 0.
       char hp[path::kMax];
-      bool follow = n == B_stat64 || n == B_stat64_extended;
+      bool follow = n == B_stat64 || n == B_stat64_extended || n == B_stat_extended;
       bool nofollow = false;
       if (int e = path::resolve(gstr(a[0]), follow, hp, nullptr, nullptr, &nofollow)) return Sys::fail(e);
       // The prefix asks for the link itself; stat(2) is the call that does not follow one.
       if (nofollow) follow = false;
       Sys r = do_stat(hp, follow, a[1]);
-      if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3]) memset(gp<void>(a[3]), 0, 8);
+      if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended || n == B_stat_extended ||
+                     n == B_lstat_extended) &&
+          a[3])
+        memset(gp<void>(a[3]), 0, 8);
       return r;
     }
-    case B_fstat64_extended: {
+    case B_fstat64_extended: case B_fstat_extended: {
       uint64_t args[2] = {a[0], a[1]};
       Sys r = bsd(c, B_fstat64, args);
       if (!r.err && a[3]) memset(gp<void>(a[3]), 0, 8);
