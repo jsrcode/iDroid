@@ -26,6 +26,9 @@ char g_root[kMax];
 char g_shm[kMax + 32];
 size_t g_root_len;
 char g_cwd[kMax] = "/";
+// A thread's own working directory (__pthread_chdir, __pthread_fchdir), or empty: the
+// process's. Relative paths the thread names are taken from it while it has one.
+thread_local std::string t_cwd;
 
 // Appends component c (length n) to the guest path buffer p (length *len).
 bool append(char* p, size_t* len, const char* c, size_t n) {
@@ -73,16 +76,26 @@ void set_shm_parent(const char* dir) {
 }
 
 const char* shm_dir() { return g_shm; }
-const char* cwd() { return g_cwd; }
+const char* cwd() { return t_cwd.empty() ? g_cwd : t_cwd.c_str(); }
 
-int chdir(const char* guest) {
+int chdir(const char* guest, bool thread) {
   char host[kMax], resolved[kMax];
   if (int e = resolve(guest, true, host, resolved)) return e;
   struct stat st;
   if (stat(host, &st) != 0) return darwin::err(errno);
   if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
-  strcpy(g_cwd, resolved);
+  if (thread) t_cwd = resolved;
+  else strcpy(g_cwd, resolved);
   return 0;
+}
+
+void thread_cwd_clear() { t_cwd.clear(); }
+
+void fork_child() {
+  // XNU's fdcopy: a child forked by a thread with a directory of its own starts there.
+  if (t_cwd.empty()) return;
+  strcpy(g_cwd, t_cwd.c_str());
+  t_cwd.clear();
 }
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
@@ -119,7 +132,7 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   if (guest[0] == '/') {
     out[0] = '/'; out[1] = 0; olen = 1;
   } else {
-    const char* b = base ? base : g_cwd;
+    const char* b = base ? base : cwd();
     olen = strlen(b);
     memcpy(out, b, olen + 1);
   }
@@ -183,8 +196,13 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 
 namespace {
 
+const char* webkit_cache_dir(const char* guest) {
+  if (const char* c = strstr(guest, "/NetworkCache/")) return c;
+  return strstr(guest, "/WebKitCache/");
+}
+
 bool network_cache_link(const char* src, const char* dst) {
-  const char* cache = strstr(src, "/NetworkCache/");
+  const char* cache = webkit_cache_dir(src + g_root_len);
   const char* blobs = cache ? strstr(cache, "/Blobs/") : nullptr;
   if (!blobs || strncmp(src, dst, blobs - src)) return false;
   std::string_view record(dst + (blobs - src));
@@ -230,7 +248,8 @@ int publish_blob(int fd, const char* src, const char* dst) {
 
 int link_fallback(const char* src, const char* dst, int error) {
   if (error != EACCES && error != EPERM) return error;
-  if (strncmp(src, g_root, g_root_len) || !network_cache_link(src, dst)) return error;
+  if (strncmp(src, g_root, g_root_len) || src[g_root_len] != '/' || !network_cache_link(src, dst))
+    return error;
   struct stat st;
   if (!lstat(dst, &st)) return EEXIST;
   int fd = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
@@ -241,8 +260,9 @@ int link_fallback(const char* src, const char* dst, int error) {
 }
 
 int unlink_file(const char* name) {
-  if (!strstr(name, "/NetworkCache/") || strncmp(name, g_root, g_root_len) ||
-      (!strstr(name, "/Blobs/") && !std::string_view(name).ends_with("-blob")))
+  if (strncmp(name, g_root, g_root_len) || name[g_root_len] != '/' ||
+      !webkit_cache_dir(name + g_root_len) ||
+      (!strstr(name + g_root_len, "/Blobs/") && !std::string_view(name).ends_with("-blob")))
     return unlink(name);
   char body[kMax];
   if (resolve(name + g_root_len, true, body) || !strcmp(body, name)) return unlink(name);
