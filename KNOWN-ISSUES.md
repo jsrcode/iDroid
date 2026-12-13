@@ -147,6 +147,48 @@ Also in this round: Spotlight's indexers (`searchd`, `corespotlightservice`,
 `spotlight.IndexAgent`) are out of the pruned list - the index behind Recents and Files' search
 is theirs, and a provider with no index answers "content unavailable" rather than an empty
 list.
+
+### The fourth round: the permission a decompression was refused
+
+Compression works on the phone and decompression failed as **a permission error**, and the
+Files app had become slow to open a folder. Both are in the code:
+
+- **`setxattr` passed the host's `EPERM` on.** Linux keeps `user.*` attributes on a regular
+  file and a directory only, and refuses them on a symbolic link, a FIFO, a socket and a device
+  node; XNU keeps them on a link as readily as on a file. An archive restored into the guest
+  holds all of those, so restoring its metadata failed where the bytes had already gone in -
+  the decompression's permission error. A refusal of that kind answers as a file system without
+  extended attributes does now (nothing to remove, `ENOATTR` to read, the set is done), and a
+  refusal by a file that could have kept the attribute is still the caller's. The same for
+  `removexattr` and `listxattr`, and `XATTR_CREATE`/`XATTR_REPLACE` are passed on in the
+  host's numbering, so a create over an existing name is `EEXIST`.
+- **`access(2)` answered from the host's user.** One host user is every guest user, so the
+  host's answer was the owner's answer whatever the caller was: a program running as one of the
+  system's users was told it could write another's file and the call that followed was refused.
+  It is answered from the guest's owner and mode now, and the superuser's execute right is
+  XNU's (anything for a folder, and a file only if it is executable at all).
+- **The host's umask narrowed what a guest asked for.** A file created `0644` came out `0600`
+  and a folder `0755` came out `0700`, which a caller that reads the mode back - `ditto`,
+  before it copies a tree - sees as its own request refused. Creating calls record the mode they
+  were asked for (`open`, `mkdir`, `mkfifo`, and a copy's own entries), and an unpacked tree's
+  folders keep the mode the archive gave them instead of the one the host needed to write into
+  them.
+- **A folder of 16k entries was slow to open.** The table from an object id to its path was a
+  ring of 8192 entries behind one shared futex, read twice per lookup and written once per
+  packed entry of a listing; `getattrlistbulk` took that lock once per entry. It is an
+  open-addressed table of 16384 entries with a version in each slot: readers take no lock, and a
+  writer never waits for another process.
+- **`kFail` and `kFs` were one bit**, so `--log fail` alone wrote the whole file-call log;
+  and `log_fail` scanned up to all 512 of its slots of shared memory per failed call, which a
+  provider failing one call in a loop pays on every one. The bit is its own and the slot is
+  found by hash. `--log all` names every kind at once.
+- **`Recently Deleted` is the `.Trash` of the folder the file was deleted from**, and "On My
+  iPhone" is a provider over `Library/FileProvider/File Provider Storage`: the `.Trash` inside
+  that root is where its deletes go. Neither `fwprep data` nor the app's own pass made that one,
+  so a delete out of On My iPhone had nowhere to put the file and the list had nothing to read.
+  Both make it now.
+
+**Not confirmed on a device**: none of this round was run on the phone it was reported from.
 ## Moving files between Android and iOS
 
 iOS's root is the app's `files/root`, so no protocol is needed to move a file across: one
