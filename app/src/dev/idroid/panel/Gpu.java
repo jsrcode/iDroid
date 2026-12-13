@@ -94,7 +94,16 @@ final class Gpu {
     static List<String> start(Context c, File home, PhoneDisplay display) {
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
-        if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
+        // Each way to draw on the CPU says so: a boot with no GPU's host in its log is then a
+        // boot that gave up on purpose, and the line names which of them it was.
+        if (!host.exists()) {
+            Log.w(TAG, "this package has no GPU's host (" + host + "): drawing on the CPU");
+            return Collections.emptyList();
+        }
+        if (new File(home, "no-gpu").exists()) {
+            Log.i(TAG, "files/no-gpu: drawing on the CPU");
+            return Collections.emptyList();
+        }
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
@@ -104,7 +113,10 @@ final class Gpu {
             if (!installBundle(c, bundleAsset, bundleDst)) {
                 boolean hasMacBundle = device == Device.MAC
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
-                if (!hasMacBundle) return Collections.emptyList();
+                if (!hasMacBundle) {
+                    Log.w(TAG, "this package carries no " + bundleAsset + ": drawing on the CPU");
+                    return Collections.emptyList();
+                }
             }
             log.delete();
             boolean watch = Device.current(c) == Device.WATCH;
@@ -150,7 +162,11 @@ final class Gpu {
                 boolean ended = end(p);
                 Log.w(TAG, "the GPU's host did not start with " + (turnip ? "Turnip" : "the device's driver"));
                 // One that has not ended may still hold the socket: no other is tried.
-                if (!ended) { stuck = true; break; }
+                if (!ended) {
+                    Log.w(TAG, "the GPU's host has not ended: no other driver is tried");
+                    stuck = true;
+                    break;
+                }
             }
             Log.w(TAG, "no GPU's host (files/gpu-host.log): drawing on the CPU");
         } catch (IOException | InterruptedException e) {
