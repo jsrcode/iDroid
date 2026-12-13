@@ -438,13 +438,19 @@ final class Gpu {
                 f.getParentFile().mkdirs();
                 try (InputStream in = apk.getInputStream(e)) {
                     byte[] bytes = readAll(in);
-                    if (f.exists() && f.length() == bytes.length && java.util.Arrays.equals(bytes, readAll(f))) continue;
+                    if (f.exists() && f.length() == bytes.length && java.util.Arrays.equals(bytes, readAll(f))) {
+                        GuestModes.share(f);  // an older build wrote it 0600 under this app's umask
+                        GuestModes.sharePath(f.getParentFile(), to);
+                        continue;
+                    }
                     // A new file, not the old one written over: a process that has it mapped keeps its own.
                     File fresh = new File(f.getPath() + ".new");
                     try (OutputStream out = new FileOutputStream(fresh)) {
                         out.write(bytes);
                     }
                     if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
+                    GuestModes.share(f);
+                    GuestModes.sharePath(f.getParentFile(), to);
                 }
             }
         }

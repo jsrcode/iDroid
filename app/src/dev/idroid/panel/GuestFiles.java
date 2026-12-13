@@ -94,6 +94,7 @@ final class GuestFiles {
                 "private/var/mobile/Media/.Trash", "private/var/mobile/.Trash"}) {
             File f = new File(root, d);
             if (!f.isDirectory()) f.mkdirs();
+            GuestModes.sharePath(f, root);
         }
         for (String d : new String[] {"private/tmp", "private/var/tmp"}) {
             File f = new File(root, d);
@@ -294,14 +295,19 @@ final class GuestFiles {
                 try (InputStream in = apk.getInputStream(e)) {
                     bytes = readAll(in);
                 }
-                if (f.exists() && f.length() == bytes.length && Arrays.equals(bytes, readAll(f))) continue;
+                if (f.exists() && f.length() == bytes.length && Arrays.equals(bytes, readAll(f))) {
+                    GuestModes.share(f);  // an older build wrote it 0600 under this app's umask
+                    GuestModes.sharePath(f.getParentFile(), to);
+                    continue;
+                }
                 // A new file, not the old one written over: a process that has it mapped keeps its own.
                 File fresh = new File(f.getPath() + ".new");
                 try (OutputStream out = new FileOutputStream(fresh)) {
                     out.write(bytes);
                 }
                 if (!fresh.renameTo(f)) throw new IOException("cannot put " + f + " in place");
-                f.setExecutable(true, false);
+                GuestModes.share(f);
+                GuestModes.sharePath(f.getParentFile(), to);
             }
         } catch (IOException e) {
             Log.w(TAG, "cannot install " + prefix, e);

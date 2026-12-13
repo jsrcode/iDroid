@@ -134,6 +134,44 @@ int main() {
   check(darwin::set_guest_mode(lnk, -1, 0640, false) == 0, "set_guest_mode(nofollow) on symlink");
 
   // Error handling for missing paths and invalid descriptors is preserved.
+  // A path on the immutable System volume: the mode the guest is shown is the host's own,
+  // never the recorded one, and its owner is root's. That is why a driver bundle the app
+  // writes under /System keeps the mode Android's umask 0077 gave it, and why every other
+  // user of the guest was refused access() to it - the app widens it where it is written.
+  char sys1[512], sys2[512], sysdir[512], sysfile[512];
+  snprintf(sys1, sizeof sys1, "%s/System", dir);
+  snprintf(sys2, sizeof sys2, "%s/Library", sys1);
+  snprintf(sysdir, sizeof sysdir, "%s/Extensions", sys2);
+  snprintf(sysfile, sizeof sysfile, "%s/reims-graphics", sysdir);
+  bool made = mkdir(sys1, 0755) == 0 && mkdir(sys2, 0755) == 0 && mkdir(sysdir, 0755) == 0;
+  FILE* sf = made ? fopen(sysfile, "w") : nullptr;
+  if (sf) fclose(sf);
+  check(made && sf != nullptr, "make a bundle beside the guest's System volume");
+  if (made && sf != nullptr) {
+    check(chmod(sysfile, 0600) == 0, "the host leaves it 0600, as umask 0077 does");
+    // 0400 is recorded as the guest's, while the host file is given 0600 so the app can
+    // write it: the two differ, so which one the guest is shown is visible.
+    check(darwin::set_guest_mode(sysfile, -1, 0400) == 0, "set_guest_mode records the mode asked for");
+    struct stat gst;
+    if (stat(sysfile, &gst) == 0) {
+      darwin::apply_guest_mode(gst, sysfile, -1);
+      check((gst.st_mode & 07777) == 0600,
+            "under /System the guest is shown the host's 0600, not the recorded 0400");
+      check(gst.st_uid == 0 && gst.st_gid == 0, "under /System the guest sees root's owner");
+    } else {
+      check(false, "stat the bundle");
+    }
+    check(chmod(sysfile, 0755) == 0, "the app widens the file on the host");
+    if (stat(sysfile, &gst) == 0) {
+      darwin::apply_guest_mode(gst, sysfile, -1);
+      check((gst.st_mode & 07777) == 0755,
+            "widened on the host, every user of the guest is shown it");
+    }
+    unlink(sysfile);
+  }
+  rmdir(sysdir);
+  rmdir(sys2);
+  rmdir(sys1);
   check(darwin::set_owner(missing, -1, 0, 1, false) == darwin::ENOENT_, "set_owner ENOENT on missing path");
   check(darwin::set_owner(nullptr, 9999, 0, 1) == darwin::EBADF_, "set_owner EBADF on bad fd");
   check(darwin::set_guest_flags(missing, -1, 0x20, false) == darwin::ENOENT_, "set_guest_flags ENOENT on missing path");
