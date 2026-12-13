@@ -245,8 +245,16 @@ void dispatch(ucontext_t* uc) {
   }
   Sys r = bsd(c, n, a);
   // A failed call, recorded whatever --log says: the log of a boot that did not ask for it
-  // still names every call that failed and the program it failed in.
-  if (r.err) log_fail(n, r.err, bsd_name(n), g_exe_path);
+  // still names every call that failed and the program it failed in. A file call names the
+  // path it was given as well: the program's own message says "content unavailable" and not
+  // which name the kernel refused, and the boot that reports it is the only one there is.
+  if (r.err) {
+    char failed[256];
+    failed[0] = 0;
+    const FsCall* which = fs_call(n);
+    if (which != nullptr && which->first >= 0) path_arg(a[which->first], failed, sizeof failed);
+    log_fail(n, r.err, bsd_name(n), g_exe_path, failed[0] ? failed : nullptr);
+  }
   // The mask first: fs_call is a scan of the table, and it is asked for every BSD call of the
   // system, most of which are not file calls at all. With the mask off - which is every boot
   // that did not ask for it - the table is not looked at.

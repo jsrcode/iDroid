@@ -73,7 +73,7 @@ void log_init_fails() {
   if (p != MAP_FAILED) g_fails = static_cast<FailSlot*>(p);
 }
 
-void log_fail(int num, int err, const char* name, const char* program) {
+void log_fail(int num, int err, const char* name, const char* program, const char* path) {
   // This runs on the failing call's own thread, in the process that made it: a program that
   // fails one call in a loop - a provider walking a folder whose entries cannot be stat'ed -
   // pays for it on every one. It looked at up to all 512 slots to find the entry of a
@@ -103,7 +103,12 @@ void log_fail(int num, int err, const char* name, const char* program) {
       }
     }
   }
-  if (shown < 3) logf("ikernel: fail %s(%d) = errno %d in %s%s", name, num, err, program ? program : "?", shown ? " (again)" : "");
+  // The path, where the call had one: one (program, call, errno) is often several names, and
+  // a report of a folder that lists nothing is answered by the names it did ask about. Each
+  // of the three lines prints the name of its own call.
+  if (shown < 3)
+    logf("ikernel: fail %s(%d) = errno %d in %s%s%s%s", name, num, err, program ? program : "?",
+         path && *path ? ": " : "", path && *path ? path : "", shown ? " (again)" : "");
 }
 
 void log_fail_summary() {

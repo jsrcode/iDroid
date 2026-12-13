@@ -172,6 +172,10 @@ int main(int argc, char** argv) {
 
   log_init();
   log_init_fails();  // before the first fork: every guest process shares the table
+  // The kinds the log was asked for, said once at boot: a log pasted for diagnosis then
+  // says by itself whether the kind it is being read for was even on.
+  logf("ikernel: log kinds %#x%s", g_log_mask,
+       g_log_mask ? "" : " (none: failures alone are recorded)");
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
   if (display) {
