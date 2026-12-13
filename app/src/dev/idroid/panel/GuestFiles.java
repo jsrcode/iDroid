@@ -83,6 +83,10 @@ final class GuestFiles {
                 "private/var/mobile/Library/Caches/com.apple.DocumentManager",
                 "private/var/mobile/Library/FileProvider/.Trash",
                 "private/var/mobile/Library/FileProvider/File Provider Storage",
+                // "On My iPhone" is a provider over File Provider Storage, and its "Recently
+                // Deleted" is a .Trash inside that root: a delete moves the file there, and a
+                // root without it answers "content unavailable" rather than an empty list.
+                "private/var/mobile/Library/FileProvider/File Provider Storage/.Trash",
                 "private/var/mobile/Containers/Data/Application",
                 "private/var/mobile/Containers/Data/SystemData",
                 "private/var/mobile/Containers/Shared/AppGroup",

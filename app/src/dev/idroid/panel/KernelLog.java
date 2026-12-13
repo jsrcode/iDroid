@@ -5,57 +5,50 @@ package dev.idroid.panel;
 import java.util.List;
 
 /**
- * The settings' one debugging switch: ikernel's trap log.
+ * The settings' kernel log: ikernel's own record of the calls it answers.
  *
  * A defect in the guest - a file call answered wrongly, a program that cannot do what it
- * should - is visible only with ikernel's own record of the calls it answered, and that
- * record is a command-line option (`--log trap`). Asking a user to type it into a file
- * under the app's data directory is asking them to have a computer to hand: this turns it
- * into a switch, and the next boot writes the option.
+ * should - is visible only with that record, and the record is a command-line option
+ * (`--log`). Asking a user to type it into a file under the app's data directory is asking
+ * them to have a computer to hand: these turn it into switches, and the next boot writes the
+ * option.
  *
- * What is in it, and what is not, is decided here, without Android's types, so that it can
- * be tested on a host: the option means the same at every boot, and a mask chosen by hand in
- * `ikernel.args` is not overridden.
+ * Two of them, because they answer different questions. The file calls are the ones that
+ * carry a name, and they are small enough to keep for a whole session: a fault that takes a
+ * minute to reproduce is still in the log when it happens. Everything is everything ikernel
+ * has, at six to eight megabytes a second while iOS starts - ten seconds of a boot - and is
+ * the one to turn on when what is wrong is not a file.
+ *
+ * What is in it is decided here, without Android's types, so that it can be tested on a host:
+ * the option means the same at every boot, and a mask chosen by hand in `ikernel.args` is not
+ * overridden.
  */
 final class KernelLog {
-    /** The preference (the settings' "panel" file) the switch keeps its state in. */
+    /** The preference (the settings' "panel" file) of the file-call switch. */
     static final String KEY = "kernel_log";
 
-    /** The option the switch adds, and what it turns on. */
+    /** And of the one that turns on everything. */
+    static final String KEY_ALL = "kernel_log_all";
+
+    /** The option the switches add. */
     private static final String OPTION = "--log";
 
-    /**
-     * The scopes the settings offer. "trap" is every call, and as much detail as ikernel has;
-     * "fs" is the calls that name a file or a directory, with the names in them and their
-     * result. A boot of iOS writes the first at six to eight megabytes a second and the second
-     * at about a hundredth of that, which is the difference between two seconds of a boot and
-     * a whole session: a fault the user has to reproduce is only in the log if the log is
-     * still being written when they do.
-     */
-    static final String KEY_SCOPE = "kernel_log_scope";
+    /** What it is given: the file calls alone, or every kind ikernel has. */
+    static final String MASK_FILES = "fs";
 
-    static final String SCOPE_ALL = "trap";
-
-    static final String SCOPE_FILES = "fs";
+    static final String MASK_ALL = "all";
 
     /**
-     * A stored scope, or the one the switch means by itself: the file calls. That is the
-     * default because it is the one that is still being written when the user reaches the
-     * fault - the detailed mask has ten seconds of a boot in it. A value from another version
-     * reads as the default rather than as nothing.
+     * What to add to a boot's command line: the option and its mask for whichever switch is
+     * on, and nothing when neither is. Everything wins over the file calls alone, as it
+     * includes them. A mask in `ikernel.args` was asked for by hand, which is the user being
+     * more specific than a switch can be, and is left alone.
      */
-    static String scope(String stored) {
-        return SCOPE_ALL.equals(stored) ? SCOPE_ALL : SCOPE_FILES;
-    }
-
-    /**
-     * What to add to a boot's command line: the option and its mask when the switch is on and
-     * `ikernel.args` does not already choose a mask, and nothing otherwise. A mask there was
-     * asked for by hand, which is the user being more specific than a switch can be.
-     */
-    static String[] forBoot(boolean on, List<String> args, String scope) {
-        if (!on || givenByHand(args)) return new String[0];
-        return new String[] {OPTION, scope(scope)};
+    static String[] forBoot(boolean all, boolean files, List<String> args) {
+        if (givenByHand(args)) return new String[0];
+        if (all) return new String[] {OPTION, MASK_ALL};
+        if (files) return new String[] {OPTION, MASK_FILES};
+        return new String[0];
     }
 
     /**

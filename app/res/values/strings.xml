@@ -214,13 +214,14 @@
     <string name="logs_collecting">Collecting the logs…</string>
     <string name="logs_failed">Could not collect the logs: %1$s</string>
     <string name="settings_logs_advanced">Advanced log settings</string>
-    <string name="logs_scope">What is recorded</string>
-    <string name="logs_scope_all">Every call</string>
-    <string name="logs_scope_files">File calls, with their names</string>
-    <string name="logs_scope_detail">Every call is six to eight megabytes a second while iOS starts - a boot filled 335 MB in under a minute. File calls are near a hundredth of that, judged by their share of the lines rather than by their bytes (they carry a name each, which the others do not), so a whole session fits, which is what a fault that takes a minute to reproduce needs. That is why it is the one chosen here.</string>
+    <string name="logs_kernel_all">Kernel: everything</string>
+    <string name="logs_kernel_all_detail">Every call the kernel answers. Large: about ten seconds of a boot</string>
+    <string name="logs_kernel_files">Kernel: the file calls</string>
+    <string name="logs_kernel_files_detail">The calls that name a file, with their names. Small: a whole session</string>
+    <string name="logs_kernel_next">The kernel switches take effect at the next boot</string>
     <string name="logs_size">Log size</string>
     <string name="logs_size_all">The whole log</string>
-    <string name="logs_size_detail">How much of the end of each log an archive keeps. What that is worth in time depends on what is recorded: measured on one phone, a boot with every call recorded filled 335 MB in under a minute (six to eight megabytes a second), so 16 MB of that is about two seconds and 256 MB about forty - while the file calls alone, which are what is recorded by default, are a hundredth of it.</string>
+    <string name="logs_size_detail">How much of the end of each log an archive keeps. With the kernel recording everything that is seconds of a boot; with the file calls, tens of minutes.</string>
     <string name="logs_filter">Keep lines with</string>
     <string name="logs_filter_none">Every line</string>
     <string name="logs_filter_hint">open, unlink, rename</string>
@@ -261,11 +262,6 @@
     <string name="update_available">Version %1$s is available</string>
     <string name="update_failed">Could not check: %1$s</string>
 
-    <string name="settings_kernel_log">Kernel debug log</string>
-    <string name="settings_kernel_log_on">The kernel records every file call it answers, for a problem\'s report</string>
-    <string name="settings_kernel_log_off">Off: no record of the kernel\'s calls, and the smaller log</string>
-    <string name="settings_kernel_log_next">from the next boot</string>
-    <string name="settings_kernel_log_warn">The record has the names, paths and sizes of the files the system read, wrote, moved or deleted - a document\'s name is in it whatever the document holds - and the names of the programs that asked. With "Every call" chosen it also has the readable text of the messages between them, which for a file handed from one app to another is the file\'s own contents, and the first bytes of a small write, which is an app\'s own data. An archive of an earlier boot keeps what it kept then. Sharing the logs shares all of it; look inside before you send it.</string>
     <string name="diag_title">Boot and display diagnostics</string>
     <string name="diag_none">No local boot recorded in this app session.</string>
     <string name="diag_ended">Ended</string>

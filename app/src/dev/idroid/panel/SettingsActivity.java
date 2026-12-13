@@ -257,22 +257,6 @@ public final class SettingsActivity extends Activity {
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         row(g, getString(R.string.settings_logs_advanced), logsSummary(), v -> go(Page.LOGS));
         if (collecting) logsDetail.setText(R.string.logs_collecting);
-        boolean logging = panel.getBoolean(KernelLog.KEY, false);
-        ui.switchRow(g, getString(R.string.settings_kernel_log),
-                getString(logging ? R.string.settings_kernel_log_on : R.string.settings_kernel_log_off),
-                logging, (button, checked) -> {
-                    panel.edit().putBoolean(KernelLog.KEY, checked).apply();
-                    button.post(this::render);  // (not inside the switch's own callback)
-                });
-        // A boot already running keeps the command line it was started with. The switch's own
-        // line, not the hint a choice of the display settings leaves: that one belongs to the
-        // card it was made in.
-        ui.footer(g, getString(R.string.settings_kernel_log_next));
-        // What the record holds is not only the calls: a report that carries it is the user's
-        // to make, and it should say so before they make it.
-        // Said whether or not the record is being written now: an archive kept from an earlier
-        // boot carries the same thing, and it is the sharing that decides who reads it.
-        ui.footer(g, getString(R.string.settings_kernel_log_warn));
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         g = group(null);
@@ -376,11 +360,23 @@ public final class SettingsActivity extends Activity {
         boolean errors = panel.getBoolean(LogOptions.KEY_ERRORS, false);
 
         LinearLayout g = group(null);
-        String scope = KernelLog.scope(panel.getString(KernelLog.KEY_SCOPE, null));
-        row(g, getString(R.string.logs_scope),
-                getString(KernelLog.SCOPE_FILES.equals(scope) ? R.string.logs_scope_files : R.string.logs_scope_all),
-                v -> chooseLogScope(panel, scope));
-        ui.footer(g, getString(R.string.logs_scope_detail));
+        // The kernel's own record: what a fault that is not the archive's own is read from.
+        // Two switches because they answer different questions - the file calls carry a name
+        // and fit a whole session, everything is ten seconds of a boot - and a boot keeps the
+        // command line it was started with.
+        boolean logAll = panel.getBoolean(KernelLog.KEY_ALL, false);
+        boolean logFiles = panel.getBoolean(KernelLog.KEY, false);
+        ui.switchRow(g, getString(R.string.logs_kernel_all), getString(R.string.logs_kernel_all_detail), logAll,
+                (button, checked) -> {
+                    panel.edit().putBoolean(KernelLog.KEY_ALL, checked).apply();
+                    button.post(this::render);  // (not inside the switch's own callback)
+                });
+        ui.switchRow(g, getString(R.string.logs_kernel_files), getString(R.string.logs_kernel_files_detail), logFiles,
+                (button, checked) -> {
+                    panel.edit().putBoolean(KernelLog.KEY, checked).apply();
+                    button.post(this::render);
+                });
+        ui.footer(g, getString(R.string.logs_kernel_next));
 
         row(g, getString(R.string.logs_size), mb <= 0 ? getString(R.string.logs_size_all) : mb + " MB",
                 v -> chooseLogSize(panel, mb));
@@ -401,17 +397,6 @@ public final class SettingsActivity extends Activity {
 
         g = group(null);
         row(g, getString(R.string.logs_what), logsSummary(), null);
-    }
-
-    /** What ikernel records: every call, or the calls that name a file. */
-    private void chooseLogScope(android.content.SharedPreferences prefs, String current) {
-        String[] labels = {getString(R.string.logs_scope_all), getString(R.string.logs_scope_files)};
-        String[] scopes = {KernelLog.SCOPE_ALL, KernelLog.SCOPE_FILES};
-        int checked = KernelLog.SCOPE_FILES.equals(current) ? 1 : 0;
-        ui.choose(null, labels, checked, which -> {
-            prefs.edit().putString(KernelLog.KEY_SCOPE, scopes[which]).apply();
-            render();
-        });
     }
 
     /** The size of each log an archive keeps. */
