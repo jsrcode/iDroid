@@ -254,6 +254,10 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0, bool t
     if (S_ISFIFO(st.st_mode) ? mkfifo(dst, (st.st_mode & 07777) | 0600)
                              : mknod(dst, (st.st_mode & (S_IFMT | 07777)) | 0600, st.st_rdev)) {
       if (errno != EPERM) return d::err(errno);
+      // Android's app data directory is mounted nodev: a device node cannot be made there at
+      // all, and the entry is left out rather than failing the copy of everything else (it
+      // has no path on the host, so what follows for the owner and the times is skipped).
+      return 0;
     }
   } else if (S_ISREG(st.st_mode)) {
     // copyfile(3) with COPYFILE_METADATA and not COPYFILE_DATA makes the file without its
@@ -314,9 +318,12 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0, bool t
       ssize_t v = lgetxattr(src, names + i, value, sizeof value);
       if (v >= 0) lsetxattr(dst, names + i, value, static_cast<size_t>(v), 0);
     }
-    uint32_t gperms = guest.st_mode & 07777;
-    uint32_t hperms = (st.st_mode & 07777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
-    if (gperms != hperms) d::set_guest_mode(dst, -1, gperms, false);
+    // The guest's mode of the copy, recorded rather than derived: the host's own bits of a
+    // folder came from mkdir's umask, and a folder copied from a root-owned one kept the
+    // mode the host needed to put its entries in - a folder copied as 0555 read-only, or as
+    // 0700 whose owner was not the caller. What a compression writes is what a decompression
+    // has to be able to write into.
+    d::set_guest_mode(dst, -1, guest.st_mode & 07777, false);
     if (uint32_t fl = d::get_guest_flags(src, -1, false)) d::set_guest_flags(dst, -1, fl, false);
     // APFS's clonefile, and copyfile(3) with COPYFILE_STAT, give the copy the source's times.
     if (times) {
@@ -636,10 +643,53 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   return Sys::ok();
 }
 
+// The host's name of a guest attribute: a Linux file keeps a user's own attributes under a
+// "user." prefix, and the guest's names go under it unchanged.
+//
+// Three kinds of name are refused here rather than passed on. A name that would land in the
+// kernel's own records - user.idroid.mode, user.idroid.owner, user.idroid.flags hold the
+// guest's mode, its owner and its flags - would change what the next stat answers, so it is
+// reserved as XNU's own bookkeeping is (EPERM). A name with a '/' in it, or an empty one, is
+// not a name Linux takes (EINVAL; XNU refuses an empty one the same way). A name of no bytes
+// at all is a bad pointer (EFAULT, what XNU's copyin of it answers).
 int xattr_name(const char* darwin_name, char* out, size_t cap) {
+  if (!darwin_name) return d::EFAULT_;
+  if (!darwin_name[0] || strchr(darwin_name, '/')) return d::EINVAL_;
+  if (strncmp(darwin_name, "idroid.", 7) == 0) return d::EPERM_;
   int n = snprintf(out, cap, "user.%s", darwin_name);
   return n > 0 && static_cast<size_t>(n) < cap ? 0 : d::ENAMETOOLONG_;
 }
+
+// Darwin's options of a set (XATTR_CREATE 0x2, XATTR_REPLACE 0x4) in the host's numbering
+// (XATTR_CREATE 0x1, XATTR_REPLACE 0x2); XATTR_NOFOLLOW 0x1 is the path's, handled by the
+// caller. Without this a create over a name that is already there was taken where XNU
+// answers EEXIST, and a replace of one that is not was answered ENOATTR.
+int xattr_flags(uint64_t options) {
+  int f = 0;
+  if (options & 0x2) f |= 0x1;
+  if (options & 0x4) f |= 0x2;
+  return f;
+}
+
+// Whether a failed attribute call means "this file cannot carry it here" rather than "the
+// caller may not". Linux keeps user.* attributes on a regular file and a directory only, and
+// refuses them on a symbolic link, a FIFO, a socket and a device node with EPERM - and a file
+// system without extended attributes answers EOPNOTSUPP. XNU keeps an attribute on a link as
+// readily as on a file, so a refusal of that kind is not one to pass on: the attribute is not
+// there (getxattr, listxattr: ENOATTR) and setting or removing it is what XNU's own file
+// system without attributes does with it, which is nothing to report. A file that could carry
+// it and still refused is a real denial, and keeps its errno.
+bool xattr_unsupported(const char* host_path, int fd, bool follow) {
+  const int e = errno;
+  if (e == ENOTSUP || e == EOPNOTSUPP) return true;
+  if (e != EPERM) return false;
+  struct stat st;
+  int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
+  const bool unsupported = r == 0 && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode);
+  errno = e;  // the caller still has the error to report if it is not this one
+  return unsupported;
+}
+
 
 // ---- setattrlist ------------------------------------------------------------------------
 
@@ -955,46 +1005,94 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
 // a table of one process's own leaves the other to walk the volume for every id. That walk
 // is what made a delete, a copy or a compress fail as "file not found" while the file was
 // right there in the list.
+//
+// The table is a hash of the id, not a ring scanned in full: a directory listing fills it with
+// every entry it packs, and a ring of eight thousand entries answered a lookup by reading all
+// of them twice, once per packed entry of the next listing. Each slot carries its own version,
+// so a reader takes no lock at all and two processes writing never wait for each other (the
+// one ring's shared futex was taken once per listed entry, which is what made a folder of the
+// Files app slow to open). What a writer does is a compare-and-swap of the slot's version, a
+// copy, and a second store; a reader that meets a slot mid-write moves to the next one.
 namespace {
 struct InodePath {
+  std::atomic<uint32_t> seq;  // even = stable, odd = being written
   std::atomic<uint64_t> ino;
   std::atomic<int32_t> fsid;
   char path[192];
 };
-constexpr int kInodePaths = 8192;
+constexpr int kInodePaths = 16384;  // power of two: the hash's low bits name the slot
+constexpr int kInodeProbe = 8;      // slots looked at before a full table overwrites one
 struct InodeTable {
-  shm::Lock lock;
-  std::atomic<uint32_t> next;
   InodePath slot[kInodePaths];
 };
 InodeTable* g_inodes;
+
+// The id alone decides the slot, so that a lookup that knows only the id (a caller whose fsid
+// names no mount) finds the entry a listing made with the volume it knew.
+uint32_t inode_hash(uint64_t ino) {
+  return static_cast<uint32_t>((ino ^ (ino >> 32)) * 0x9e3779b97f4a7c15ull >> 40);
+}
 }  // namespace
 
 // Called once, before the first fork, so that every process shares the one table.
 void init_inode_table() { g_inodes = shm::make<InodeTable>(); }
 
 void remember_inode(const char* guest_path, int32_t fsid, uint64_t ino) {
-  if (!guest_path || !guest_path[0] || strlen(guest_path) >= sizeof g_inodes->slot[0].path) return;
-  if (!g_inodes) return;
-  shm::Hold h(g_inodes->lock);
-  InodePath& s = g_inodes->slot[g_inodes->next];
-  s.ino = ino;
-  s.fsid = fsid;
-  memcpy(s.path, guest_path, strlen(guest_path) + 1);
-  g_inodes->next = (g_inodes->next + 1) % kInodePaths;
+  if (!g_inodes || !guest_path || !guest_path[0] || ino <= 2) return;
+  const size_t len = strlen(guest_path);
+  if (len >= sizeof g_inodes->slot[0].path) return;
+  const uint32_t h = inode_hash(ino);
+  for (int k = 0; k <= kInodeProbe; ++k) {
+    InodePath& s = g_inodes->slot[(h + k) & (kInodePaths - 1)];
+    uint32_t v = s.seq.load(std::memory_order_relaxed);
+    if (v & 1) continue;  // another process is writing this one
+    const uint64_t held = s.ino.load(std::memory_order_relaxed);
+    if (held != 0 && (held != ino || s.fsid.load(std::memory_order_relaxed) != fsid)) continue;
+    if (held == ino && !memcmp(s.path, guest_path, len + 1)) return;  // the answer it holds
+    if (!s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) continue;
+    s.ino.store(ino, std::memory_order_relaxed);
+    s.fsid.store(fsid, std::memory_order_relaxed);
+    memcpy(s.path, guest_path, len + 1);
+    s.seq.store(v + 2, std::memory_order_release);
+    return;
+  }
+  // Every slot of the window is taken by another id: the first one is overwritten, so that a
+  // table that has filled still answers the ids being listed now.
+  InodePath& s = g_inodes->slot[h & (kInodePaths - 1)];
+  uint32_t v = s.seq.load(std::memory_order_relaxed);
+  while (v & 1) v = s.seq.load(std::memory_order_relaxed);
+  if (!s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) return;
+  s.ino.store(ino, std::memory_order_relaxed);
+  s.fsid.store(fsid, std::memory_order_relaxed);
+  memcpy(s.path, guest_path, len + 1);
+  s.seq.store(v + 2, std::memory_order_release);
 }
 
-const char* lookup_inode(int32_t fsid, uint64_t ino) {
-  if (!g_inodes) return nullptr;
-  for (const auto& s : g_inodes->slot)
-    if (s.path[0] && s.ino == ino && s.fsid == fsid) return s.path;
-  // A caller that took its ids from a volume's own listing names that volume; one that took
-  // them elsewhere may name another (the device number stat reported before it was made the
-  // mount's, a volume reached through a firmlink). The inode numbers are the host's and
-  // unique across the guest's volumes, so the id alone still names one object.
-  for (const auto& s : g_inodes->slot)
-    if (s.path[0] && s.ino == ino) return s.path;
-  return nullptr;
+// The path of the id, copied out (a caller cannot hold a slot against a writer), preferring
+// the entry that names the volume the caller asked about. The second pass takes the id alone,
+// which is what a caller whose fsid names no mount needs: APFS reports a per-volume number,
+// and a caller that took its number from an older call has one that names nothing here.
+bool lookup_inode(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  if (!g_inodes || ino <= 2) return false;
+  const uint32_t h = inode_hash(ino);
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int k = 0; k <= kInodeProbe; ++k) {
+      const InodePath& s = g_inodes->slot[(h + k) & (kInodePaths - 1)];
+      const uint32_t v1 = s.seq.load(std::memory_order_acquire);
+      if ((v1 & 1) || s.ino.load(std::memory_order_relaxed) != ino) continue;
+      const int32_t held = s.fsid.load(std::memory_order_relaxed);
+      if (pass == 0 && held != fsid) continue;
+      char tmp[sizeof s.path];
+      memcpy(tmp, s.path, sizeof tmp);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (s.seq.load(std::memory_order_relaxed) != v1) continue;
+      const size_t len = strnlen(tmp, sizeof tmp - 1);
+      if (len == 0 || len + 1 > cap) continue;
+      memcpy(out, tmp, len + 1);
+      return true;
+    }
+  }
+  return false;
 }
 
 // Walks the volume for the id: breadth first from its mount point, down to a depth that
@@ -1044,12 +1142,24 @@ bool scan_for_inode(int32_t fsid, uint64_t ino, char* out, size_t out_size) {
   return false;
 }
 
+// The path the shared table holds for the id, when the file it names is still that file: the
+// entry outlives a rename and a delete, and a path that no longer holds the id would be
+// answered for a file that is not there (open(2) of it fails, or opens the wrong one).
+bool fsgetpath_known(int32_t fsid, uint64_t ino, char* out, size_t out_size) {
+  char guest[192];
+  if (!lookup_inode(fsid, ino, guest, sizeof guest)) return false;
+  char host[path::kMax];
+  struct stat st;
+  if (path::resolve(guest, false, host) != 0 || lstat(host, &st) != 0) return false;
+  if (static_cast<uint64_t>(st.st_ino) != ino) return false;
+  snprintf(out, out_size, "%s", guest);
+  return true;
+}
+
 bool fsgetpath_for(int32_t fsid, uint64_t ino, char* out, size_t out_size) {
-  if (const char* s = lookup_inode(fsid, ino)) {
-    snprintf(out, out_size, "%s", s);
-    return true;
-  }
-  if (!scan_for_inode(fsid, ino, out, out_size)) return false;
+  if (fsgetpath_known(fsid, ino, out, out_size)) return true;
+  if (!find_inode_path(fsid, ino, out, out_size) && !scan_for_inode(fsid, ino, out, out_size))
+    return false;
   remember_inode(out, fsid, ino);
   return true;
 }
@@ -1108,7 +1218,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       uint32_t want = static_cast<uint32_t>(a[isat ? 2 : 1]) & 07777;
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
-      if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
+      // The host's umask is not the guest's, and it took its bits off what was asked for: a
+      // folder made 0755 came out 0700. The guest's own mode is recorded whichever it was,
+      // so that what mkdir(2) was asked for is what stat(2) reports next.
+      d::set_guest_mode(hp, -1, want, false);
       d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
       *out = Sys::ok();
       return true;
@@ -1463,11 +1576,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_flock: *out = host(flock(static_cast<int>(a[0]), static_cast<int>(a[1]))); return true;
     case B_getdtablesize: *out = Sys::ok(1000); return true;
     case B_umask: *out = Sys::ok(umask(static_cast<mode_t>(a[0]))); return true;
-    case B_mkfifo:
+    case B_mkfifo: {
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      *out = host(mkfifo(hp, static_cast<mode_t>(a[1])));
+      // The host's umask would take its bits off the mode asked for, and a FIFO keeps no
+      // recorded one (set_guest_mode gives special files the host's): made 0600, then set to
+      // what the caller asked for, which is what its next stat reports.
+      uint32_t want = static_cast<uint32_t>(a[1]) & 07777;
+      if (mkfifo(hp, want | 0600) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      if (chmod(hp, want) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      *out = Sys::ok();
       return true;
+    }
     case B_pathconf: case B_fpathconf: {
       // _PC_LINK_MAX 1, NAME_MAX 4, PATH_MAX 5, PIPE_BUF 6, CASE_SENSITIVE 11, ...
       static const int64_t kVals[] = {0, 32767, 255, 255, 255, 1024, 512, 1, 0, 0, 0, 1, 1, 64};
@@ -1683,14 +1803,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       ssize_t r;
-      if (n == B_fgetxattr) r = fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
+      const int fd = n == B_fgetxattr ? static_cast<int>(a[0]) : -1;
+      bool follow = true;
+      if (fd >= 0) r = fgetxattr(fd, nm, gp<void>(a[2]), a[3]);
       else {
         bool nofollow = false;
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp, nullptr, nullptr, &nofollow))) { *out = Sys::fail(e); return true; }
-        const bool link = (a[5] & 1) || nofollow;
-        r = link ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
+        follow = !((a[5] & 1) || nofollow);
+        r = follow ? getxattr(hp, nm, gp<void>(a[2]), a[3]) : lgetxattr(hp, nm, gp<void>(a[2]), a[3]);
       }
-      if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
+      // A file that cannot carry attributes has none: that is ENOATTR, as a file system
+      // without them answers, not the host's refusal.
+      if (r < 0 && (errno == ENODATA || xattr_unsupported(hp, fd, follow))) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
       return true;
     }
@@ -1698,34 +1822,44 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       int r;
-      if (n == B_fsetxattr) {
-        if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
-        r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], 0);
+      const int fd = n == B_fsetxattr ? static_cast<int>(a[0]) : -1;
+      bool follow = true;
+      if (fd >= 0) {
+        if (d::is_macos_sealed_fd(fd)) { *out = Sys::fail(d::EROFS_); return true; }
+        r = fsetxattr(fd, nm, gp<void>(a[2]), a[3], xattr_flags(a[5]));
       } else {
         bool nofollow = false;
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp, nullptr, nullptr, &nofollow))) { *out = Sys::fail(e); return true; }
         if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = (a[5] & 1) || nofollow ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], 0)
-                                   : setxattr(hp, nm, gp<void>(a[2]), a[3], 0);
+        follow = !((a[5] & 1) || nofollow);
+        r = follow ? setxattr(hp, nm, gp<void>(a[2]), a[3], xattr_flags(a[5]))
+                   : lsetxattr(hp, nm, gp<void>(a[2]), a[3], xattr_flags(a[5]));
       }
-      *out = (r < 0 && (errno == ENOTSUP || errno == EOPNOTSUPP)) ? Sys::ok() : host(r);
+      // Kept where the file can keep it, and nothing to report where it cannot: a file system
+      // without extended attributes drops it, as XNU's does, and Linux's user.* attributes do
+      // not exist on a link, a FIFO, a socket or a device node. A refusal by a file that could
+      // have kept it is the caller's, and is passed on.
+      *out = (r < 0 && xattr_unsupported(hp, fd, follow)) ? Sys::ok() : host(r);
       return true;
     }
     case B_removexattr: case B_fremovexattr: {
       char nm[256];
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       int r;
-      if (n == B_fremovexattr) {
-        if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
-        r = fremovexattr(static_cast<int>(a[0]), nm);
+      const int fd = n == B_fremovexattr ? static_cast<int>(a[0]) : -1;
+      bool follow = true;
+      if (fd >= 0) {
+        if (d::is_macos_sealed_fd(fd)) { *out = Sys::fail(d::EROFS_); return true; }
+        r = fremovexattr(fd, nm);
       } else {
         // (path, name, options): XATTR_NOFOLLOW 0x1 asks for the link itself.
         bool nofollow = false;
         if ((e = path::resolve(gstr(a[0]), !(a[2] & 1), hp, nullptr, nullptr, &nofollow))) { *out = Sys::fail(e); return true; }
         if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = (a[2] & 1) || nofollow ? lremovexattr(hp, nm) : removexattr(hp, nm);
+        follow = !((a[2] & 1) || nofollow);
+        r = follow ? removexattr(hp, nm) : lremovexattr(hp, nm);
       }
-      if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
+      if (r < 0 && (errno == ENODATA || xattr_unsupported(hp, fd, follow))) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
       return true;
     }
@@ -1735,17 +1869,25 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // user.idroid.* (the mode, owner and flags kept here for the guest). XATTR_NOFOLLOW 1.
       char names[8192];
       ssize_t got;
-      if (n == B_flistxattr) {
-        got = flistxattr(static_cast<int>(a[0]), names, sizeof names);
+      const int fd = n == B_flistxattr ? static_cast<int>(a[0]) : -1;
+      bool follow = true;
+      if (fd >= 0) {
+        got = flistxattr(fd, names, sizeof names);
       } else {
         const char* p = gstr(a[0]);
         if (!p) { *out = Sys::fail(d::EFAULT_); return true; }
         if ((e = path::resolve(p, !(a[3] & 1), hp))) { *out = Sys::fail(e); return true; }
-        got = (a[3] & 1) ? llistxattr(hp, names, sizeof names) : listxattr(hp, names, sizeof names);
+        follow = !(a[3] & 1);
+        got = follow ? listxattr(hp, names, sizeof names) : llistxattr(hp, names, sizeof names);
       }
       if (got < 0) {
-        *out = Sys::fail((errno == ENOTSUP || errno == EOPNOTSUPP) ? d::ENOATTR_ : d::err(errno));
-        return true;
+        // A file that cannot carry attributes lists none: an empty list is the answer, not an
+        // error (XNU's listxattr on a file system without them).
+        if (xattr_unsupported(hp, fd, follow)) got = 0;
+        else {
+          *out = Sys::fail(d::err(errno));
+          return true;
+        }
       }
       char listed[8192];
       size_t total = 0;
