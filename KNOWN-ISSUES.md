@@ -249,6 +249,16 @@ the paths of the `ENOTDIR` failures are what the diagnosis stands on.
 faults, and the calls are answered from XNU's own table. What the device has to say about them
 is the next report.
 
+### Recently Deleted: what the newest log does and does not say
+
+The `.Trash` lead stands, and this boot adds nothing to it: no line of it names `Trash`. What
+it does say is where the provider got to - `fileproviderd` opening the AppGroup container and
+`mkdirat("File Provider Storage")` answering `EEXIST`, so the folder it lists is there and it
+is the one the app writes into. The delete itself is unrecorded in this boot because no entry
+was deleted in it. **What is needed is a log of a boot in which an item is deleted and the
+`Recently Deleted` tab is then opened**: the failure lines carry the paths now, so the
+`getattrlist`/`openat` the listing is refused will name the folder it looked under.
+
 ## Moving files between Android and iOS
 
 iOS's root is the app's `files/root`, so no protocol is needed to move a file across: one
@@ -315,6 +325,37 @@ That is the case when the guide's "Graphics" item says the GPU cannot draw for i
 GPU, give its tracking issue a 👍 or write in
 [Discussions](https://github.com/tiann/iDroid/discussions/categories/ideas), rather than opening
 an issue.
+
+### The driver bundle no other user of the guest could read (beta, after v0.6)
+
+The log of the boot that reported the GPU broken says it in one line per program: six
+`access(33) = errno 13` on `/System/Library/Extensions/reims-graphics.bundle`, from
+`cameracaptured`, `backboardd`, `SpringBoard`, `chronod`, `MercuryPosterExtension` and
+`SBRendererService` - exactly the six clients `gpu-host` logged opening in the boot that drew.
+In that boot it logged none, `rt-diag` counted no pipeline and no texture, and the display said
+`the app has no surface`. The GPU's own parts are byte-identical to v0.6's and no GPU file
+changed since; what changed is the answer to `access(2)`.
+
+- **`access(2)` is answered as the guest, and `/System` keeps the host's mode.** Commit
+  `7297a3d` made `B_access`/`B_faccessat` answer from `access_guest()`, which reads the mode
+  the guest is shown. `apply_guest_mode()` returns early for a path on the immutable System
+  volume - `/System`, `/Applications`, `/usr`, `/bin`, `/sbin` - giving it owner 0 and the
+  host's mode rather than a recorded one, which is what those volumes are. But the driver
+  bundle is a file **the app writes** under `/System` at every boot, and the app runs under
+  Android's umask 0077: `mkdirs()` made the bundle's folders 0700 and the written files 0600.
+  Before `7297a3d`, `access(2)` went to the host's `access(2)` and the host's one user owns
+  them all, so everyone was allowed; now every user of the guest but root is refused, and the
+  processes that draw for iOS cannot load the driver. The app widens what it writes now
+  (`GuestModes.share`, `shareDir`, `sharePath`), the folders it makes on the way included.
+- **The inode/path table is not involved.** It was the other candidate, and it is not:
+  `remember_inode`/`record_inode_path` (commit `40b9b8d`) are read by `openbyid_np` and
+  `fsgetpath` alone, neither appears in this boot's failures, and `git diff v0.6..HEAD` has
+  no change in `kernel/gpu.cpp`, `gpu.h`, `iosurface.cpp`, `display_link.h` or `iokit*.cpp`.
+
+**Tested on a device**: no - the fix is the app's, and no boot has run it yet. What the same
+log does establish is the refusal, and that the bundle is the only thing of the GPU path it
+refuses: the file is there, its bytes match the package's, and nothing else on that path
+fails.
 
 ## The signing key
 
