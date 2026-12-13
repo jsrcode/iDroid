@@ -182,11 +182,20 @@ Files app had become slow to open a folder. Both are in the code:
   and `log_fail` scanned up to all 512 of its slots of shared memory per failed call, which a
   provider failing one call in a loop pays on every one. The bit is its own and the slot is
   found by hash. `--log all` names every kind at once.
-- **`Recently Deleted` is the `.Trash` of the folder the file was deleted from**, and "On My
-  iPhone" is a provider over `Library/FileProvider/File Provider Storage`: the `.Trash` inside
-  that root is where its deletes go. Neither `fwprep data` nor the app's own pass made that one,
-  so a delete out of On My iPhone had nowhere to put the file and the list had nothing to read.
-  Both make it now.
+- **`Recently Deleted` is still "content unavailable", and the `.Trash` is not why.** The
+  folder it lists (`Library/FileProvider/File Provider Storage/.Trash`) has always been there,
+  and a delete moves the entry into it: the writing side works. What fails is the reading side -
+  the provider's enumeration of that folder yields no item, and a provider that cannot list its
+  trash shows "content unavailable" rather than an empty list. Not diagnosed yet. The two file
+  calls still answered `ENOSYS` are `getdirentriesattr` (222) and `searchfs` (225); the
+  attributes a CoreSpotlight/DesktopServices `getattrlistbulk` asks for are packed
+  (`ATTR_CMN_GEN_COUNT` and `ATTR_CMN_DOCUMENT_ID` come back 0), so a caller that needs a
+  non-zero document id is another candidate. `--log fail` now names a failing call where it
+  used to be silent, which is what this needs next.
+- **Decompression now reports `100078`,** which is not a Darwin errno (those stop at 106) and
+  not a POSIX one: it is a framework error the Files app's ArchiveService returns, and the
+  domain string beside it is what names it. Until it is decoded, what the kernel can say is the
+  call underneath it - which `--log fail` and `--log fs` now record.
 
 **Not confirmed on a device**: none of this round was run on the phone it was reported from.
 ## Moving files between Android and iOS
