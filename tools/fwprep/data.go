@@ -43,11 +43,6 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		// The local provider's own storage, which "On My iPhone" is a provider over, and the
 		// trash a delete out of it goes through.
 		"mobile/Library/FileProvider", "mobile/Library/FileProvider/File Provider Storage",
-		// "On My iPhone" is a provider over File Provider Storage, and its "Recently
-		// Deleted" is a .Trash inside that root - where a delete out of the Files app moves
-		// the file to. Without it the delete has nowhere to put the file and the list has
-		// nothing to read, which is what "content unavailable" was.
-		"mobile/Library/FileProvider/File Provider Storage/.Trash",
 		"mobile/Library/FileProvider/.Trash",
 		// Where a delete puts a file before it is gone for good: Files' "Recently
 		// Deleted" lists what is in these, and a delete with nowhere to put it fails.
