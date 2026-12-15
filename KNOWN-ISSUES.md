@@ -133,13 +133,15 @@ says "no such file or directory" about its own source. Four faults fed it:
   `getattrlistbulk` alike.
 - **The table was one process's own.** The ids in a list are packed by `fileproviderd` and named
   by Files, so a per-process table left the second process to walk the volume for every id. The
-  table lives in the shared arena now (`init_inode_table`, made before the first fork) and holds
-  8192 entries.
+  table lives in the shared arena now (`init_ino_cache`, made before the first fork): 2048
+  entries of 512-byte paths, an object's own path kept apart from a listing's hint, behind 64
+  striped locks, with a 512-slot process-local fallback.
 - **The walk gave up at 4096 objects**, which Files' own trees exceed, and it refused ids whose
   fsid was not one of the guest's mounts - but `stat(2)` reported the raw host device number
   there while `getattrlist` and `fsgetpath` use the guest's fsid, so the two ids of one file did
   not match. `stat` (`do_stat`, `fstat`, and the disk-node paths) reports the guest device
-  number everywhere now, and an id of an unknown volume searches the whole root.
+  number everywhere now, and the walk is kept to the volume the fsid names: the AppGroup and
+  Data/Application containers first (2048 entries each), then the rest of it with 4096.
 - **A miss now logs the id, the volume and the program** (under `--log missing`), so the next
   bundle names what still goes unresolved instead of only counting it.
 
@@ -175,9 +177,9 @@ Files app had become slow to open a folder. Both are in the code:
   them.
 - **A folder of 16k entries was slow to open.** The table from an object id to its path was a
   ring of 8192 entries behind one shared futex, read twice per lookup and written once per
-  packed entry of a listing; `getattrlistbulk` took that lock once per entry. It is an
-  open-addressed table of 16384 entries with a version in each slot: readers take no lock, and a
-  writer never waits for another process.
+  packed entry of a listing; `getattrlistbulk` took that lock once per entry. The table is in
+  shared memory now: 2048 slots, an object's own path kept apart from a listing's hint, behind
+  64 striped locks, with a 512-slot process-local fallback.
 - **`kFail` and `kFs` were one bit**, so `--log fail` alone wrote the whole file-call log;
   and `log_fail` scanned up to all 512 of its slots of shared memory per failed call, which a
   provider failing one call in a loop pays on every one. The bit is its own and the slot is
@@ -351,7 +353,7 @@ changed since; what changed is the answer to `access(2)`.
   processes that draw for iOS cannot load the driver. The app widens what it writes now
   (`GuestModes.share`, `shareDir`, `sharePath`), the folders it makes on the way included.
 - **The inode/path table is not involved.** It was the other candidate, and it is not:
-  `remember_inode`/`record_inode_path` (commit `40b9b8d`) are read by `openbyid_np` and
+  `record_inode_path`/`note_inode_path` (commit `40b9b8d`) are read by `openbyid_np` and
   `fsgetpath` alone, neither appears in this boot's failures, and `git diff v0.6..HEAD` has
   no change in `kernel/gpu.cpp`, `gpu.h`, `iosurface.cpp`, `display_link.h` or `iokit*.cpp`.
 
@@ -371,4 +373,4 @@ official app. Sign your own builds with your own key and package name
 Long-press iDroid's icon → **Settings** → **Share logs**, after the problem and before opening the
 app again (each boot overwrites the log), and attach the ZIP file to a
 [bug report](https://github.com/tiann/iDroid/issues/new/choose). A report without logs is closed
-after a week.
+at once; reply to it with them and it is reopened.

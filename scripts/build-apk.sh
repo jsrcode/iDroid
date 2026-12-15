@@ -9,8 +9,9 @@ set -e
 cd "$(dirname "$0")/.."
 SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
 BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
-JAR="$SDK/platforms/android-36/android.jar"
-[ -f "$JAR" ] || JAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)"
+JAR="$SDK/platforms/android-37.0/android.jar"
+[ -f "$JAR" ] || JAR="$SDK/platforms/android-37/android.jar"
+[ -f "$JAR" ] || { echo "Install Android SDK Platform 37" >&2; exit 1; }
 O=build/apk
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
@@ -24,12 +25,30 @@ if [ -z "$VERSION_CODE" ]; then
   VERSION_CODE="$(git rev-list --count HEAD 2>/dev/null)"
   [ -n "$VERSION_CODE" ] || { VERSION_CODE=1; echo "build-apk.sh: no git history: version code 1"; }
 fi
+# A tool's wrapper may be a batch file rather than a plain file: the Windows SDK ships
+# d8.bat and apksigner.bat, while aapt2 and zipalign ship as .exe, which the shell finds by
+# itself. Take whichever the SDK has, in the order the SDK itself prefers.
+tool() {
+  for cand in "$1" "$1.bat" "$1.exe"; do
+    if [ -f "$cand" ]; then printf '%s\n' "$cand"; return 0; fi
+  done
+  echo "build-apk.sh: no $1" >&2
+  return 1
+}
+D8="$(tool "$BT/d8")"
+APKSIGNER="$(tool "$BT/apksigner")"
+# The zip of the APK's entries; without it nothing can be added to base.apk.
+command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (install zip, or zip.exe on Windows)"; exit 1; }
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
 "$BT/aapt2" compile --dir app/res -o "$O/res.zip"
 "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
 javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
-"$BT/d8" --lib "$JAR" --min-api 26 --output "$O/dex" $(find "$O/classes" -name '*.class')
+# d8 reads a file of its own arguments, which keeps the command line short: where the SDK's
+# wrapper is a batch file, the shell hands it to cmd.exe, which limits what a command line
+# may carry, and the app's classes are more than that.
+find "$O/classes" -name '*.class' > "$O/dex-args.txt"
+"$D8" --lib "$JAR" --min-api 26 --output "$O/dex" "@$O/dex-args.txt"
 (cd "$O/dex" && zip -q -j ../base.apk classes.dex)
 mkdir -p "$O/lib/arm64-v8a"
 cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
@@ -92,14 +111,13 @@ if [ -n "$GPU_PROGRAMS" ] && { [ -d build/gpu/bundle/reims-graphics.bundle ] || 
   fi
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
     lib/arm64-v8a/libreims_vgpu_compile.so $GPU_ASSETS)
-  # Turnip and what loads it (scripts/build-gpu.sh driver), which the host takes where the
-  # device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
-  if [ -f build/gpu/driver/libvulkan_freedreno.so ]; then
+  # The Vulkan adapter works with the system driver even in builds without Mesa.
+  if [ -f build/gpu/driver/libidroid_vulkan.so ]; then
     cp build/gpu/driver/*.so "$O/lib/arm64-v8a/"
     DRIVER_LIBS="$(cd build/gpu/driver && ls *.so | sed 's|^|lib/arm64-v8a/|')"
     (cd "$O" && zip -q base.apk $DRIVER_LIBS)
   else
-    echo "build-apk.sh: no build/gpu/driver: no Turnip where the device's driver is below the floor"
+    echo "build-apk.sh: no build/gpu/driver: no Vulkan adapter or bundled Mesa driver"
   fi
 else
   echo "build-apk.sh: no GPU programs (build/gpu-official or build/gpu) or no Metal bundle: the app will draw on the CPU"
@@ -134,8 +152,8 @@ if command -v go >/dev/null; then
 else
   echo "build-apk.sh: no Go: the app cannot prepare a downloaded firmware"
 fi
-# The licenses of Turnip and libadrenotools, where the package carries them (above).
-if [ -f "$O/lib/arm64-v8a/libvulkan_freedreno.so" ]; then
+# Both the standalone shim and a full driver build carry license notices.
+if [ -f "$O/lib/arm64-v8a/libidroid_vulkan.so" ]; then
   mkdir -p "$O/assets"
   cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
   (cd "$O" && zip -q base.apk assets/NOTICES.txt)
@@ -165,7 +183,8 @@ else
 fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
-for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; do
+for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid-map-snapshot.dylib \
+              build/guest-installer/idroid-sensors.dylib build/guest-dns/idroid-dns build/guest-location/idroid-location; do
   if [ -f "$daemon" ]; then
     cp "$daemon" "$O/assets/daemons/"
   else
@@ -180,10 +199,10 @@ if [ -f build/guest-dns/idroid-dns-mac ]; then
 else
   echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
 fi
-if [ -d build/guest-installer/clip ]; then
-  mkdir -p "$O/assets/clip"
-  cp -R build/guest-installer/clip/Payload "$O/assets/clip/"
-  (cd "$O" && zip -q -r base.apk assets/clip)
+if [ -d build/guest-installer/share ]; then
+  mkdir -p "$O/assets/share"
+  cp -R build/guest-installer/share/Payload "$O/assets/share/"
+  (cd "$O" && zip -q -r base.apk assets/share)
 fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
@@ -193,11 +212,12 @@ mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
-"$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
+"$APKSIGNER" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
 # Every build keeps its own copy, named by the version it carries: a file replaced in place
 # cannot be told from the build before it, and the version a phone runs is what a bug report
 # names. idroid.apk stays the newest, for the scripts that install it.
 NAMED="$O/idroid-$VERSION_NAME-$VERSION_CODE.apk"
 cp "$O/idroid.apk" "$NAMED"
 ls -l "$O/idroid.apk" "$NAMED"
+
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"

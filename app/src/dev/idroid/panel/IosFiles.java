@@ -5,21 +5,33 @@ package dev.idroid.panel;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
+import android.database.MatrixCursor;
+import android.graphics.Point;
 import android.net.Uri;
 import android.os.Build;
+import android.os.CancellationSignal;
 import android.os.Environment;
+import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
+import android.provider.DocumentsContract.Document;
+import android.provider.DocumentsContract.Root;
+import android.provider.DocumentsProvider;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.util.Log;
+import android.webkit.MimeTypeMap;
 
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -27,59 +39,404 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Files between Android and iOS.
+ * iOS's files in Android's: the folders of the root that hold what the iPhone's user keeps,
+ * as a documents provider, so that Android's Files app and every app's file picker open,
+ * save, copy, rename and delete them. As Twoyi's TwoyiDocumentsProvider shows its guest's
+ * storage, but with document ids that name a root and a path in it (never a path of this
+ * device), and every path checked to stay inside its root, through links too.
  *
- * There is no protocol here: iOS's root is a directory of this app's (files/root, the firmware
- * unpacked), so a file "in iOS" and a file "on Android" are two places one program can read and
- * write. What is left is to put each file where the other side looks:
+ * Two roots for each iOS device installed (the phone, the iPad), each id naming its device, so
+ * a document kept by another app stays that device's after the app switches devices:
+ *  - "On My iPhone": the Files app's own storage (the FileProvider.LocalStorage app group's
+ *    "File Provider Storage"), once iOS's Files app has made it. What Android puts there shows
+ *    in iOS's Files app under On My iPhone.
+ *  - "iOS user folder": /private/var/mobile, the whole of the iPhone user's home (Media, the
+ *    apps' containers): for someone who knows what they move.
  *
- * - Android to iOS: into the iOS directory the user chose, written as NAME.part and renamed when
- *   whole, so that no half file is ever seen there.
- * - iOS to Android: into Android's Downloads/iDroid (a MediaStore download), where every file
- *   manager and the Files app of Android's own picker see it.
- *
- * Owners: a file written here gets no owner attribute (this is Java, and the guest's owner lives
- * in an xattr only ikernel writes), so iOS reads it as owned by whoever the app's host user maps
- * to. It is made readable and writable for all (0666, 0777 for a directory) for that reason.
+ * Files are this app's own, as every iOS process is a child of it with its uid (README), so
+ * nothing is copied or translated: what one side writes the other reads. iOS's apps see a
+ * change when they look again (Files: pull down to refresh).
  */
-final class IosFiles {
+public final class IosFiles extends DocumentsProvider {
     private static final String TAG = "iDroid";
+    static final String AUTHORITY = "dev.idroid.panel.files";
 
-    private IosFiles() { }
+    private static final String FILES = "files", MOBILE = "mobile";
+    // Root ids: DEVICE.KIND, as "phone.files"; document ids: ROOT:PATH, as "phone.files:Notes/a.txt".
+    private static final String LOCAL_STORAGE = "group.com.apple.FileProvider.LocalStorage";
+    private static final String METADATA = ".com.apple.mobile_container_manager.metadata.plist";
+
+    private static final String[] ROOT_COLUMNS = {
+            Root.COLUMN_ROOT_ID, Root.COLUMN_FLAGS, Root.COLUMN_ICON, Root.COLUMN_TITLE,
+            Root.COLUMN_SUMMARY, Root.COLUMN_DOCUMENT_ID, Root.COLUMN_AVAILABLE_BYTES, Root.COLUMN_MIME_TYPES,
+    };
+    private static final String[] DOCUMENT_COLUMNS = {
+            Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE, Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS, Document.COLUMN_SIZE,
+    };
+
+    @Override
+    public boolean onCreate() {
+        return true;
+    }
+
+    static File mobile(Context c, Device d) {
+        return new File(d.home(c), "root/private/var/mobile");
+    }
+
+    /** The Files app's On My iPhone folder of the device the app is now, null until iOS has made it. */
+    static File localStorage(Context c) {
+        return localStorage(c, Device.current(c));
+    }
+
+    static File localStorage(Context c, Device d) {
+        File[] groups = new File(mobile(c, d), "Containers/Shared/AppGroup").listFiles();
+        if (groups == null) return null;
+        for (File g : groups) {
+            File storage = new File(g, "File Provider Storage");
+            if (!storage.isDirectory()) continue;
+            // The container manager's metadata names the group; a binary plist keeps the string whole.
+            File meta = new File(g, METADATA);
+            if (meta.length() <= 0 || meta.length() > 65536) continue;
+            byte[] bytes = new byte[(int) meta.length()];
+            try (FileInputStream in = new FileInputStream(meta)) {
+                int n = 0;
+                for (int r; n < bytes.length && (r = in.read(bytes, n, bytes.length - n)) > 0; ) n += r;
+            } catch (IOException e) {
+                continue;
+            }
+            if (new String(bytes, StandardCharsets.ISO_8859_1).contains(LOCAL_STORAGE)) return storage;
+        }
+        return null;
+    }
+
+    private static String rootId(Device d, String kind) {
+        return d.name().toLowerCase(Locale.ROOT) + "." + kind;
+    }
+
+    /** The iOS device a root id names, if it is installed; null otherwise (never the current one instead). */
+    private Device device(String root) {
+        int dot = root.indexOf('.');
+        if (dot < 0) return null;
+        for (Device d : Device.values())
+            if (d.ios() && d.name().toLowerCase(Locale.ROOT).equals(root.substring(0, dot)))
+                return d.installed(getContext()) ? d : null;
+        return null;
+    }
+
+    private File base(String root) {
+        Device d = device(root);
+        if (d == null) return null;
+        String kind = root.substring(root.indexOf('.') + 1);
+        if (FILES.equals(kind)) return localStorage(getContext(), d);
+        if (MOBILE.equals(kind)) return mobile(getContext(), d);
+        return null;
+    }
+
+    /** The file a document id names; throws where it names none, or one outside its root. */
+    private File file(String id) throws FileNotFoundException {
+        int colon = id.indexOf(':');
+        File base = colon < 0 ? null : base(id.substring(0, colon));
+        if (base == null) throw new FileNotFoundException("no root for " + id);
+        return inside(base, id.substring(colon + 1), id);
+    }
+
+    /** base/rel, if it stays inside base through links; throws otherwise. */
+    private static File inside(File base, String rel, String id) throws FileNotFoundException {
+        return IosFileTree.inside(base, rel, id);
+    }
+
+    /**
+     * Tells Android to read the roots again: they come and go with a device's firmware and
+     * with its Files app's storage, and Android keeps the list it read last.
+     */
+    static void rootsChanged(Context c) {
+        c.getContentResolver().notifyChange(DocumentsContract.buildRootsUri(AUTHORITY), null, false);
+    }
+
+    /** What queryRoots would list now, to tell when it changes (SendToAndroid looks). */
+    static String rootsState(Context c) {
+        StringBuilder b = new StringBuilder();
+        for (Device d : Device.listed())
+            if (d.ios() && d.installed(c)) b.append(d.name()).append(localStorage(c, d) != null ? "+" : "-");
+        return b.toString();
+    }
+
+    private String id(String parentId, String name) {
+        int colon = parentId.indexOf(':');
+        String rel = parentId.substring(colon + 1);
+        return parentId.substring(0, colon + 1) + (rel.isEmpty() ? name : rel + "/" + name);
+    }
+
+    private static String root(String id) {
+        return id.substring(0, Math.max(0, id.indexOf(':')));
+    }
+
+    private static String parent(String id) {
+        int colon = id.indexOf(':'), slash = id.lastIndexOf('/');
+        return slash > colon ? id.substring(0, slash) : id.substring(0, colon + 1);
+    }
+
+    @Override
+    public Cursor queryRoots(String[] projection) {
+        MatrixCursor c = new MatrixCursor(projection != null ? projection : ROOT_COLUMNS);
+        Context ctx = getContext();
+        for (Device d : Device.listed()) {
+            if (!d.ios() || !d.installed(ctx)) continue;
+            File files = localStorage(ctx, d);
+            if (files != null) addRoot(c, d, FILES, R.string.files_root_files, R.string.files_root_files_summary, files);
+            addRoot(c, d, MOBILE, R.string.files_root_mobile, R.string.files_root_mobile_summary, mobile(ctx, d));
+        }
+        c.setNotificationUri(ctx.getContentResolver(), DocumentsContract.buildRootsUri(AUTHORITY));
+        return c;
+    }
+
+    private void addRoot(MatrixCursor c, Device d, String kind, int title, int summary, File dir) {
+        if (!dir.isDirectory()) return;
+        String id = rootId(d, kind);
+        MatrixCursor.RowBuilder row = c.newRow();
+        row.add(Root.COLUMN_ROOT_ID, id);
+        row.add(Root.COLUMN_DOCUMENT_ID, id + ":");
+        row.add(Root.COLUMN_TITLE, d.words(getContext().getString(title)).toString());
+        row.add(Root.COLUMN_SUMMARY, d.words(getContext().getString(summary)).toString());
+        row.add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE | Root.FLAG_LOCAL_ONLY | Root.FLAG_SUPPORTS_IS_CHILD);
+        row.add(Root.COLUMN_ICON, R.mipmap.ic_launcher);
+        row.add(Root.COLUMN_AVAILABLE_BYTES, dir.getUsableSpace());
+        row.add(Root.COLUMN_MIME_TYPES, "*/*");
+    }
+
+    @Override
+    public Cursor queryDocument(String id, String[] projection) throws FileNotFoundException {
+        MatrixCursor c = new MatrixCursor(projection != null ? projection : DOCUMENT_COLUMNS);
+        File f = file(id);
+        if (!f.exists()) throw new FileNotFoundException(id);
+        addDocument(c, id, f);
+        return c;
+    }
+
+    @Override
+    public Cursor queryChildDocuments(String parentId, String[] projection, String sortOrder)
+            throws FileNotFoundException {
+        MatrixCursor c = new MatrixCursor(projection != null ? projection : DOCUMENT_COLUMNS);
+        // The root is found once for the listing, not once a child (the Files app's storage is a search).
+        int colon = parentId.indexOf(':');
+        File base = colon < 0 ? null : base(parentId.substring(0, colon));
+        if (base == null) throw new FileNotFoundException("no root for " + parentId);
+        for (File f : IosFileTree.listChildren(base, parentId.substring(colon + 1), parentId)) {
+            addDocument(c, id(parentId, f.getName()), f);
+        }
+        c.setNotificationUri(getContext().getContentResolver(),
+                DocumentsContract.buildChildDocumentsUri(AUTHORITY, parentId));
+        return c;
+    }
+
+    private void addDocument(MatrixCursor c, String id, File f) {
+        int flags = 0;
+        boolean top = id.endsWith(":");
+        if (f.isDirectory()) {
+            if (f.canWrite()) flags |= Document.FLAG_DIR_SUPPORTS_CREATE;
+        } else if (f.canWrite()) {
+            flags |= Document.FLAG_SUPPORTS_WRITE;
+        }
+        if (mime(f).startsWith("image/")) flags |= Document.FLAG_SUPPORTS_THUMBNAIL;
+        if (!top && f.getParentFile() != null && f.getParentFile().canWrite())
+            flags |= Document.FLAG_SUPPORTS_DELETE | Document.FLAG_SUPPORTS_RENAME;
+        MatrixCursor.RowBuilder row = c.newRow();
+        row.add(Document.COLUMN_DOCUMENT_ID, id);
+        String root = root(id);
+        Device d = top ? device(root) : null;
+        row.add(Document.COLUMN_DISPLAY_NAME, top ? (d != null ? d : Device.PHONE).words(getContext().getString(
+                root.endsWith("." + FILES) ? R.string.files_root_files : R.string.files_root_mobile)).toString() : f.getName());
+        row.add(Document.COLUMN_MIME_TYPE, mime(f));
+        row.add(Document.COLUMN_SIZE, f.isDirectory() ? null : f.length());
+        row.add(Document.COLUMN_LAST_MODIFIED, f.lastModified());
+        row.add(Document.COLUMN_FLAGS, flags);
+    }
+
+    private static String mime(File f) {
+        if (f.isDirectory()) return Document.MIME_TYPE_DIR;
+        String name = f.getName();
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) {
+            String m = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot + 1).toLowerCase(Locale.ROOT));
+            if (m != null) return m;
+        }
+        return "application/octet-stream";
+    }
+
+    @Override
+    public String getDocumentType(String id) throws FileNotFoundException {
+        return mime(file(id));
+    }
+
+    @Override
+    public boolean isChildDocument(String parentId, String id) {
+        if (!root(parentId).equals(root(id))) return false;
+        try {
+            String p = file(parentId).getCanonicalPath(), c = file(id).getCanonicalPath();
+            return c.startsWith(p + File.separator);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    @Override
+    public ParcelFileDescriptor openDocument(String id, String mode, CancellationSignal signal)
+            throws FileNotFoundException {
+        File f = file(id);
+        if (f.isDirectory()) throw new FileNotFoundException(id + " is a folder");
+        int access = ParcelFileDescriptor.parseMode(mode);
+        if ((access & ParcelFileDescriptor.MODE_WRITE_ONLY) == 0)  // (MODE_READ_WRITE has its bit too)
+            return ParcelFileDescriptor.open(f, access);
+        // Written: iOS is told when the writer closes it, so a Files window that shows the
+        // folder in Android redraws too. Until then the file is being written (writing()).
+        String key = identity(f);
+        if (key != null) {
+            synchronized (WRITERS) {
+                WRITERS.merge(key, 1, Integer::sum);
+            }
+        }
+        try {
+            return ParcelFileDescriptor.open(f, access, new android.os.Handler(android.os.Looper.getMainLooper()),
+                    e -> {
+                        if (key != null) {
+                            synchronized (WRITERS) {
+                                if (WRITERS.computeIfPresent(key, (k, n) -> n > 1 ? n - 1 : null) == null)
+                                    PLACEHOLDERS.remove(key);  // saved into: no longer only made
+                            }
+                        }
+                        shared(f);
+                        changed(parent(id));
+                    });
+        } catch (IOException e) {
+            if (key != null) {
+                synchronized (WRITERS) {
+                    WRITERS.computeIfPresent(key, (k, n) -> n > 1 ? n - 1 : null);
+                }
+            }
+            throw new FileNotFoundException(id + ": " + e.getMessage());
+        }
+    }
+
+    /**
+     * Files an Android app has open for writing through this provider, by identity (device and
+     * inode, which a rename keeps): how many descriptors.
+     */
+    private static final java.util.Map<String, Integer> WRITERS = new java.util.HashMap<>();
+    /** Files createDocument made that no writer has closed yet: empty, but not a finished save. */
+    private static final java.util.Set<String> PLACEHOLDERS = new java.util.HashSet<>();
+
+    private static String identity(File f) {
+        try {
+            android.system.StructStat st = android.system.Os.stat(f.getPath());
+            return st.st_dev + ":" + st.st_ino;
+        } catch (android.system.ErrnoException e) {
+            return null;
+        }
+    }
+
+    /** Whether an Android app has f open for writing through this provider (SendToAndroid waits). */
+    static boolean writing(File f) {
+        String key = identity(f);
+        synchronized (WRITERS) {
+            return key != null && WRITERS.containsKey(key);
+        }
+    }
+
+    /** Whether f is a document made here and not yet saved into (SendToAndroid waits). */
+    static boolean placeholder(File f) {
+        String key = identity(f);
+        synchronized (WRITERS) {
+            return key != null && PLACEHOLDERS.contains(key);
+        }
+    }
+
+    @Override
+    public AssetFileDescriptor openDocumentThumbnail(String id, Point size, CancellationSignal signal)
+            throws FileNotFoundException {
+        // The picture itself: Android's Files app scales it.
+        ParcelFileDescriptor pfd = ParcelFileDescriptor.open(file(id), ParcelFileDescriptor.MODE_READ_ONLY);
+        return new AssetFileDescriptor(pfd, 0, AssetFileDescriptor.UNKNOWN_LENGTH);
+    }
+
+    @Override
+    public String createDocument(String parentId, String mimeType, String displayName) throws FileNotFoundException {
+        File dir = file(parentId);
+        String name = displayName.replace('/', '_');
+        if (name.isEmpty() || name.equals(".") || name.equals("..")) name = "_";
+        File f = new File(dir, name);
+        for (int n = 2; f.exists(); n++) {  // as Twoyi's: "name (2)" beside one that exists
+            int dot = name.lastIndexOf('.');
+            String stem = dot > 0 ? name.substring(0, dot) : name, ext = dot > 0 ? name.substring(dot) : "";
+            f = new File(dir, stem + " (" + n + ")" + ext);
+        }
+        String id = id(parentId, f.getName());
+        file(id);
+        try {
+            boolean made = Document.MIME_TYPE_DIR.equals(mimeType) ? f.mkdir() : f.createNewFile();
+            if (!made) throw new IOException("not made");
+            String key = f.isFile() ? identity(f) : null;
+            if (key != null) {
+                synchronized (WRITERS) {
+                    PLACEHOLDERS.add(key);
+                }
+            }
+        } catch (IOException e) {
+            throw new FileNotFoundException("cannot make " + id + ": " + e.getMessage());
+        }
+        shared(f);
+        changed(parentId);
+        return id;
+    }
+
+    @Override
+    public String renameDocument(String id, String displayName) throws FileNotFoundException {
+        File f = file(id);
+        String name = displayName.replace('/', '_');
+        String parentId = parent(id), to = id(parentId, name);
+        File t = file(to);
+        if (t.exists() || !f.renameTo(t)) throw new FileNotFoundException("cannot rename " + id + " to " + name);
+        changed(parentId);
+        return to;
+    }
+
+    @Override
+    public void deleteDocument(String id) throws FileNotFoundException {
+        File f = file(id);
+        if (id.endsWith(":")) throw new FileNotFoundException("a root is not deleted");
+        if (!delete(f)) throw new FileNotFoundException("cannot delete " + id);
+        changed(parent(id));
+    }
+
+    /** f and, for a folder, everything in it; a link is removed, never followed. */
+    private static boolean delete(File f) {
+        return IosFileTree.delete(f);
+    }
+
+    /** Readable and writable by everyone, as iOS's own files there: the umask makes it this user's alone. */
+    static void shared(File f) {
+        if (!f.setReadable(true, false) || !f.setWritable(true, false))
+            Log.w(TAG, "cannot share " + f);
+        if (f.isDirectory()) f.setExecutable(true, false);
+    }
+
+    private void changed(String parentId) {
+        Context c = getContext();
+        Uri uri = DocumentsContract.buildChildDocumentsUri(AUTHORITY, parentId);
+        c.getContentResolver().notifyChange(uri, null, false);
+    }
+
+    // ---- What the rest of the app uses: the transfer screen and the iOS storage volume ----
 
     /** The iOS file system's root: the same tree the guest sees as "/". */
     static File root(Context c) {
         return new File(Kernel.home(c), "root");
     }
 
-    /** The app group the Files app's local storage lives in ("On My iPhone"). */
-    private static final String LOCAL_STORAGE_GROUP = "group.com.apple.FileProvider.LocalStorage";
-
-    /**
-     * The folder iOS's Files app shows as **On My iPhone**: `File Provider Storage` in the
-     * app group `group.com.apple.FileProvider.LocalStorage`, under
-     * `/private/var/mobile/Containers/Shared/AppGroup/<UUID>-<group>/`.
-     *
-     * The UUID is the container manager's, made when the group is first asked for, so it is not
-     * a name that can be written down: it is read back from the metadata plist each container
-     * carries (`.com.apple.mobile_container_manager.metadata.plist`, whose
-     * `MCMMetadataIdentifier` is the group). The directory is not made here - a container
-     * manager that finds one it did not make refuses it - and `null` means this Data volume
-     * has no such container yet, which is what the app shows as "open Files once".
-     */
+    /** The Files app's On My iPhone folder of the device the app is now, or null. */
     static File filesApp(Context c) {
-        File groups = new File(root(c), "private/var/mobile/Containers/Shared/AppGroup");
-        File[] containers = groups.listFiles();
-        if (containers == null) return null;
-        for (File container : containers) {
-            File plist = new File(container, ".com.apple.mobile_container_manager.metadata.plist");
-            if (isGroup(plist, LOCAL_STORAGE_GROUP)) return new File(container, "File Provider Storage");
-        }
-        return null;
+        return localStorage(c);
     }
-
-    /** The metadata plist every container carries, whose MCMMetadataIdentifier is its name. */
-    private static final String METADATA = ".com.apple.mobile_container_manager.metadata.plist";
 
     /** One app's folder of "On My iPhone": the app container's own Documents directory. */
     static final class AppFolder {
@@ -186,21 +543,6 @@ final class IosFiles {
             if (apple == null) apple = s;
         }
         return apple;
-    }
-
-    /**
-     * Whether a container's metadata plist is the one of a group.
-     *
-     * The file is a few hundred bytes and holds `MCMMetadataIdentifier` and the group's name.
-     * A device's own containers write it as a binary plist and ours as XML, but a plist keeps
-     * its strings as they were written either way, so the group's name is in the bytes of both;
-     * what this looks for is the key and the name together, out of the first 8 KB.
-     */
-    private static boolean isGroup(File plist, String group) {
-        if (!plist.isFile()) return false;
-        // The name is this container's and nothing else's: the whole value, not a substring
-        // of the file (a group whose name extends this one is another group).
-        return group.equals(Plist.string(Plist.dictionary(plist), "MCMMetadataIdentifier"));
     }
 
     /**
@@ -320,26 +662,6 @@ final class IosFiles {
         return target;
     }
 
-    private static String mime(File f) {
-        String name = f.getName();
-        int dot = name.lastIndexOf('.');
-        String ext = dot < 0 ? "" : name.substring(dot + 1).toLowerCase(Locale.ROOT);
-        switch (ext) {
-            case "jpg": case "jpeg": return "image/jpeg";
-            case "png": return "image/png";
-            case "heic": return "image/heic";
-            case "gif": return "image/gif";
-            case "mp4": case "m4v": return "video/mp4";
-            case "mov": return "video/quicktime";
-            case "mp3": return "audio/mpeg";
-            case "m4a": return "audio/mp4";
-            case "pdf": return "application/pdf";
-            case "txt": return "text/plain";
-            case "zip": return "application/zip";
-            default: return "application/octet-stream";
-        }
-    }
-
     /** A name no other file in the directory has, for a new file of that name. */
     static File free(File dir, String name) {
         File f = new File(dir, name);
@@ -353,4 +675,5 @@ final class IosFiles {
         }
         return new File(dir, base + " " + System.currentTimeMillis() + ext);
     }
+
 }

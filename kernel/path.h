@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstring>
 
+struct stat;
+
 namespace idroid::path {
 
 inline constexpr size_t kMax = 4096;
@@ -28,6 +30,8 @@ const char* shm_dir();
 // The calling thread's working directory (a resolved guest path): its own, or else the
 // process's.
 const char* cwd();
+// The process-wide working directory, ignoring any calling-thread override.
+const char* process_cwd();
 // Changes the process's working directory, or with thread the calling thread's own
 // (__pthread_chdir); returns 0 or a Darwin errno.
 int chdir(const char* guest, bool thread = false);
@@ -48,6 +52,12 @@ void fork_child();
 // all (FSOPT_NOFOLLOW_ANY): one in the middle of the path is ELOOP, as XNU's namei answers.
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out = nullptr,
             const char* base_guest = nullptr, bool* nofollow = nullptr, bool no_link_anywhere = false);
+// Like resolve(), and also gives the final component's lstat metadata, where the walk took
+// one that is not a link, so the caller need not stat the same file again. have_st says
+// whether it did.
+// nofollow, when given, is resolve()'s: whether the path carried the "/.nofollow/" prefix.
+int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
+                 bool* have_st, const char* base_guest = nullptr, bool* nofollow = nullptr);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS).

@@ -40,26 +40,21 @@ final class LogShare {
     /** Writes the archive (on a thread of the caller's: it reads megabytes) and returns it. */
     static File collect(Context c) throws IOException {
         dump(c);  // ikernel writes what its system calls have failed with before the log is read
-        File dir = LogProvider.dir(c);
-        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no " + dir);
-        File[] old = dir.listFiles();
-        if (old != null) for (File f : old) f.delete();  // an archive is shared once
-
-        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-        File zip = new File(dir, "idroid-logs-" + stamp + ".zip");
-        File home = Kernel.home(c);
-        // How much of each log, and what of it: the settings' advanced page (LogOptions).
-        android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
-        int mb = LogOptions.tailMb(prefs.getString(LogOptions.KEY_TAIL, null));
-        String[] words = LogOptions.words(prefs.getString(LogOptions.KEY_FILTER, null));
-        boolean errors = prefs.getBoolean(LogOptions.KEY_ERRORS, false);
-        long max = LogOptions.tailBytes(mb);
-        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+        return archive(LogProvider.dir(c), out -> {
+            File home = Kernel.home(c);
+            // How much of each log, and what of it: the settings' advanced page (LogOptions).
+            android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+            int mb = LogOptions.tailMb(prefs.getString(LogOptions.KEY_TAIL, null));
+            String[] words = LogOptions.words(prefs.getString(LogOptions.KEY_FILTER, null));
+            boolean errors = prefs.getBoolean(LogOptions.KEY_ERRORS, false);
+            long max = LogOptions.tailBytes(mb);
             text(out, "device.txt", "Collected " + new Date() + "\n\n"
                     + "This archive keeps: " + LogOptions.describe(mb, words, errors)
                     + " of ikernel.log; every other log and the settings are kept from their end"
                     + " up to that many bytes, and the rule is applied to ikernel.log only\n\n"
-                    + SettingsActivity.device(c) + "\n" + listing(home));
+                    + SettingsActivity.device(c)
+                    + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
+                    + "\n" + listing(home));
             // The word rule is for ikernel's log, the one that grows without bound. The others
             // are small enough to keep whole, and its words cut them to nonsense: with the rule
             // on, gpu-host.log kept 7 lines of 311 - the ones that said "client 1 opened".
@@ -72,7 +67,41 @@ final class LogShare {
             for (String name : SETTINGS) tail(out, name, new File(home, name), max);
             logcat(out);  // four megabytes at most, and not ikernel's lines: kept whole
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
+        });
+    }
+
+    interface Contents {
+        void write(ZipOutputStream out) throws IOException;
+    }
+
+    private static File lastArchive;  // break ties on filesystems with coarse modification times
+
+    // A recipient may still be opening the previous URI. Serialize collectors across
+    // activity recreations, never reuse a name and rotate only after a successful close.
+    static synchronized File archive(File dir, Contents contents) throws IOException {
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no " + dir);
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+        File zip = File.createTempFile("idroid-logs-" + stamp + "-", ".zip", dir);
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            contents.write(out);
+        } catch (IOException | RuntimeException e) {
+            zip.delete();
+            throw e;
         }
+        File previous = null;
+        File[] files = dir.listFiles();
+        if (files != null) for (File f : files) {
+            String name = f.getName();
+            if (f.equals(zip) || !name.startsWith("idroid-logs-") || !name.endsWith(".zip")) continue;
+            if (previous == null || f.equals(lastArchive)
+                    || (!previous.equals(lastArchive) && f.lastModified() > previous.lastModified())) {
+                if (previous != null) previous.delete();
+                previous = f;
+            } else {
+                f.delete();
+            }
+        }
+        lastArchive = zip;
         return zip;
     }
 
@@ -155,7 +184,7 @@ final class LogShare {
     }
 
     /** A file's last bytes, whole: what an archive of a settings file wants. */
-    private static void tail(ZipOutputStream out, String name, File f, long max) throws IOException {
+    static void tail(ZipOutputStream out, String name, File f, long max) throws IOException {
         tail(out, name, f, max, new String[0], false);
     }
 
@@ -175,11 +204,22 @@ final class LogShare {
             long len = r.length(), from = Math.max(0, len - max);
             out.putNextEntry(new ZipEntry(name));
             if (from > 0) out.write(("[the first " + from + " of " + len + " bytes are left out]\n").getBytes("UTF-8"));
-            r.seek(from);
-            if (from > 0) while (r.getFilePointer() < len && r.read() != '\n') { }  // from a line's start
+            // A boot can truncate the file and a running guest can keep appending.
+            // Stop at EOF or the original end. Include the preceding byte in the scan
+            // so a line starting exactly at the limit is kept.
+            boolean skip = from > 0;
+            long start = skip ? from - 1 : from;
+            r.seek(start);
             byte[] buf = new byte[64 << 10];
             if (!filtering) {
-                for (int n; (n = r.read(buf)) > 0; ) out.write(buf, 0, n);
+                for (long left = len - start; left > 0; ) {
+                    int n = r.read(buf, 0, (int) Math.min(buf.length, left));
+                    if (n <= 0) break;
+                    left -= n;
+                    int i = 0;
+                    while (skip && i < n) skip = buf[i++] != '\n';
+                    if (i < n) out.write(buf, i, n - i);
+                }
             } else {
                 long kept = 0, seen = 0;
                 // The bytes of a line as they are, and the same bytes read as text for the
@@ -187,8 +227,13 @@ final class LogShare {
                 // it back as UTF-8 would double every byte over 0x7f - a Chinese file name
                 // would arrive as rubble, and a word typed in Chinese would never match.
                 java.io.ByteArrayOutputStream line = new java.io.ByteArrayOutputStream(256);
-                for (int n; (n = r.read(buf)) > 0; ) {
-                    for (int i = 0; i < n; ++i) {
+                for (long left = len - start; left > 0; ) {
+                    int n = r.read(buf, 0, (int) Math.min(buf.length, left));
+                    if (n <= 0) break;
+                    left -= n;
+                    int i = 0;
+                    while (skip && i < n) skip = buf[i++] != '\n';
+                    for (; i < n; ++i) {
                         if (buf[i] != '\n') { line.write(buf[i]); continue; }
                         ++seen;
                         if (LogOptions.keep(new String(line.toByteArray(), "UTF-8"), words, errorsOnly)) {

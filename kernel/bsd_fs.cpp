@@ -24,22 +24,22 @@
 #include <cstdio>
 #include <cstring>
 
+#include "cred.h"
 #include "darwin.h"
+#include "download.h"
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
 #include "trap.h"
 #include "proc.h"
+#include "sem.h"
 #include "shm.h"
+#include "threads.h"
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
-
-// Defined below (fsgetpath's inode table); getattrlist fills it, init_inode_table makes it.
-void remember_inode(const char* guest_path, int32_t fsid, uint64_t ino);
-void init_inode_table();
 
 namespace {
 
@@ -277,14 +277,23 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0, bool t
     }
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return d::err(errno);
+    if (!depth && download::importing(g_exe_path, src)) {
+      if (int error = download::snapshot(in, st)) {
+        close(in);
+        return d::err(error);
+      }
+    }
     int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.st_mode & 07777) | 0600);
     if (out < 0) { int e = d::err(errno); close(in); return e; }
     int e = 0;
     static std::atomic<bool> g_ficlone_unsupported{false};
     bool cloned = false;
     if (!g_ficlone_unsupported.load(std::memory_order_relaxed)) {
+      // Android SELinux denies FICLONE on app_data_file / shell data mounts with EACCES
+      // (and seccomp filters may return EPERM), whereas bad fd modes return EBADF in VFS.
       if (ioctl(out, 0x40049409 /*FICLONE*/, in) == 0) cloned = true;
-      else if (errno == EOPNOTSUPP || errno == ENOTTY || errno == EINVAL || errno == ENOSYS)
+      else if (errno == EOPNOTSUPP || errno == ENOTTY || errno == EINVAL || errno == ENOSYS ||
+               errno == EACCES || errno == EPERM)
         g_ficlone_unsupported.store(true, std::memory_order_relaxed);
     }
     if (!cloned) {
@@ -303,6 +312,10 @@ int clone_tree(const char* src, const char* dst, bool own, int depth = 0, bool t
         break;
       }
     }
+    // APFS clones keep a regular file's access and modification times. Use the
+    // snapshot from before the fallback copy read the source and wrote the clone.
+    const timespec times[] = {st.st_atim, st.st_mtim};
+    if (!e && futimens(out, times) != 0) e = d::err(errno);
     close(in);
     close(out);
     if (e) { unlink(dst); return e; }
@@ -367,39 +380,56 @@ uint32_t vnode_type(mode_t m) {
   return 0;
 }
 
-// Lock-free-across-fork (fsid, inode) -> guest path cache populated by getattrlist so
-// fsgetpath / fsgetpath_ext can resolve in-process NSURL bookmarks back to real paths.
-constexpr size_t kInoCacheSize = 512;
-struct InoCacheSlot {
-  std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
-  uint64_t key = 0;
-  char path[256]{};
+// Shared (fsid, inode) -> guest path cache in shm, populated by getattrlist and
+// directory listings so fsgetpath / openbyid_np can resolve NSURL bookmarks and
+// cross-process file-reference URLs (e.g. Files/FileProvider -> Books) back to paths.
+constexpr size_t kInoCacheSize = 2048;
+constexpr size_t kInoCacheStripes = 64;
+struct InoPath {
+  uint64_t ino = 0;
+  int32_t fsid = 0;
+  char path[512]{};
+  bool matches(int32_t f, uint64_t i) const { return ino == i && fsid == f; }
 };
-InoCacheSlot g_ino_cache[kInoCacheSize];
+// A listing can fill every slot. Keep its hints apart from paths learned
+// for individual objects, and update both under the stripe lock so a
+// renamed object cannot leave an obsolete hint behind.
+struct InoCacheSlot {
+  InoPath object, listed;
+};
+struct InoCacheStripe {
+  shm::Lock lock;
+  uint8_t pad[60];
+};
+struct InoCache {
+  InoCacheStripe stripes[kInoCacheStripes];
+  InoCacheSlot slots[kInoCacheSize];
+};
+InoCache* g_ino_cache = nullptr;
 
-uint64_t ino_key(int32_t fsid, uint64_t ino) {
-  return (static_cast<uint64_t>(static_cast<uint32_t>(fsid)) << 48) ^ ino;
+size_t ino_slot(int32_t fsid, uint64_t ino) {
+  return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kInoCacheSize);
 }
 
-void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
-  if (!guest_path || guest_path[0] != '/' || ino <= 2) return;
-  size_t len = strlen(guest_path);
-  if (len >= sizeof(InoCacheSlot::path)) return;
-  uint64_t k = ino_key(fsid, ino);
-  InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
-  uint32_t v = s.seq.load(std::memory_order_relaxed);
-  if (v & 1) return;  // another thread is writing this slot
-  if (!s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) return;
-  s.key = k;
-  memcpy(s.path, guest_path, len + 1);
-  s.seq.store(v + 2, std::memory_order_release);
+// Bounded process-local fallback cache mirroring InoCacheSlot's object/listed
+// split, so unrelated processes evicting shm slots cannot drop this process's
+// active bookmarks or directory-listed hints.
+constexpr size_t kLocalInoCacheSize = 512;
+struct LocalInoSlot {
+  std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
+  InoPath object, listed;
+};
+LocalInoSlot g_local_ino_cache[kLocalInoCacheSize];
+
+size_t local_ino_slot(int32_t fsid, uint64_t ino) {
+  return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kLocalInoCacheSize);
 }
 
 constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
                    kFsoptResolveBeneath = 0x1000;
 
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
-                   uint64_t size, uint64_t options, int fd = -1, bool dir_only = false) {
+                   uint64_t size, uint64_t options, int fd = -1, bool dir_only = false, bool listed = false) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   memcpy(al, gp<uint8_t>(alist), 24);
   uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4];
@@ -473,14 +503,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   if (vol_root)
     st.st_ino = 2;
   else
-    record_inode_path(mnt.fsid, st.st_ino, guest_path);
-  // Every object whose attributes are packed here is one a caller may later name by its id
-  // alone: fsgetpath is how Foundation turns a URL into a file reference before it renames
-  // over a file, copies one, or deletes one. A listing packs hundreds of entries per call,
-  // and remembering only the entry that asked for ATTR_CMN_FULLPATH (below) left every
-  // other id to be found by walking the volume, which gives up after 4096 objects. Past
-  // that point every such operation failed as "file not found" (-43, fnfErr).
-  remember_inode(guest_path[0] ? guest_path : "/", mnt.fsid, st.st_ino);
+    record_inode_path(mnt.fsid, st.st_ino, guest_path, listed);
   uint64_t parent_ino = vol_root ? 1 : 2;
   if (!vol_root && (rc & (0x80u | 0x4000000u))) {
     const char* slash = strrchr(guest_path, '/');
@@ -496,7 +519,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           struct stat pst{};
           if (stat(ph, &pst) == 0) {
             parent_ino = pst.st_ino;
-            record_inode_path(mnt.fsid, parent_ino, pg);
+            record_inode_path(mnt.fsid, parent_ino, pg, listed);
           }
         }
       }
@@ -897,17 +920,46 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 
 }  // namespace
 
+void init_ino_cache() {
+  if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
+}
+
+void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed) {
+  if (!g_ino_cache || !guest_path || guest_path[0] != '/' || ino <= 2) return;
+  size_t len = strlen(guest_path);
+  if (len >= sizeof(InoPath::path)) return;
+  {
+    size_t slot = ino_slot(fsid, ino);
+    shm::Hold h(g_ino_cache->stripes[slot % kInoCacheStripes].lock);
+    InoCacheSlot& s = g_ino_cache->slots[slot];
+    auto remember = [&](InoPath& entry) {
+      entry.ino = ino;
+      entry.fsid = fsid;
+      memcpy(entry.path, guest_path, len + 1);
+    };
+    if (!listed || s.object.matches(fsid, ino)) remember(s.object);
+    if (listed || s.listed.matches(fsid, ino)) remember(s.listed);
+  }
+  LocalInoSlot& ls = g_local_ino_cache[local_ino_slot(fsid, ino)];
+  uint32_t v = ls.seq.load(std::memory_order_relaxed);
+  if (!(v & 1) && ls.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) {
+    auto remember_local = [&](InoPath& entry) {
+      entry.ino = ino;
+      entry.fsid = fsid;
+      memcpy(entry.path, guest_path, len + 1);
+    };
+    if (!listed || ls.object.matches(fsid, ino)) remember_local(ls.object);
+    if (listed || ls.listed.matches(fsid, ino)) remember_local(ls.listed);
+    ls.seq.store(v + 2, std::memory_order_release);
+  }
+}
+
 // The cache above, for the calls that learn of a file without asking for its attributes:
 // a directory read returns the inodes of a whole folder, and openbyid_np is what asks for
 // one of them by number afterwards (Foundation replaces a file in place that way, and the
 // Files app's zip of a folder is written that way).
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
-  record_inode_path(fsid, ino, guest_path);
-  // Both tables: this process's small cache, and the one in the shared arena that every
-  // process reads. The id a listing returned is named again by another process - the
-  // provider packs the folder, the app opens the entry - and a table of one process's own
-  // leaves the other to walk the volume for it.
-  remember_inode(guest_path, fsid, ino);
+  record_inode_path(fsid, ino, guest_path, true);
 }
 
 // A last resort for fsgetpath: walk the volume's tree for the inode. The file it is asked
@@ -918,8 +970,14 @@ const char* mount_point(int32_t fsid);
 
 namespace {
 bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, uint64_t ino,
-                   char* out, size_t cap, int depth, int* budget) {
+                   char* out, size_t cap, int depth, int* budget,
+                   const char* const* skip_roots, size_t n_skip) {
   if (depth > 8 || *budget <= 0) return false;
+  // One volume's tree only: an object number names a file within the volume it was given for,
+  // and the same number names another file on another volume. A mount met below a root is
+  // another volume's, and neither what is found in it nor what is kept from it may be named
+  // with this fsid.
+  if (volume_dev(host_dir) != fsid) return false;
   DIR* d = opendir(host_dir);
   if (!d) return false;
   bool found = false;
@@ -934,15 +992,26 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
       continue;
     struct stat st;
     if (lstat(h, &st) != 0) continue;
-    record_inode_path(fsid, st.st_ino, g);
-    if (static_cast<uint64_t>(st.st_ino) == ino) {
-      snprintf(out, cap, "%s", g);
-      found = true;
+    if (static_cast<uint64_t>(st.st_ino) == ino && volume_dev(h) == fsid) {
+      // A single miss can visit thousands of entries and evict cached paths,
+      // including the rest of a bookmark's path. Keep only the hit.
+      record_inode_path(fsid, st.st_ino, g);
+      int n = snprintf(out, cap, "%s", g);
+      found = n > 0 && static_cast<size_t>(n) < cap;
       break;
     }
-    if (S_ISDIR(st.st_mode) && find_inode_at(h, g, fsid, ino, out, cap, depth + 1, budget)) {
-      found = true;
-      break;
+    if (S_ISDIR(st.st_mode)) {
+      bool skipped = false;
+      for (size_t i = 0; i < n_skip; ++i) {
+        if (strcmp(g, skip_roots[i]) == 0) {
+          skipped = true;
+          break;
+        }
+      }
+      if (!skipped && find_inode_at(h, g, fsid, ino, out, cap, depth + 1, budget, skip_roots, n_skip)) {
+        found = true;
+        break;
+      }
     }
   }
   closedir(d);
@@ -951,21 +1020,55 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
 }  // namespace
 
 bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
-  // A caller names the volume with the fsid it was given, and that is not always one of the
-  // two here (APFS reports a per-volume number, and a fsid of 1 is what a caller has when it
-  // took the number from an older call): the tree is searched all the same, since a wrong
-  // answer here is ENOENT for a file that exists.
-  if (ino <= 2) return false;
-  (void)mount_point(fsid);
+  // A caller names the volume with the fsid it was given, and only that volume's tree is
+  // searched: an answer from another volume is a path to a different file that happens to
+  // carry the same number, which is worse than no answer at all. A number that names no mount
+  // here names nothing to search - and cannot be one a caller was given, since every call that
+  // answers with an fsid (stat's st_dev, getattrlist's ATTR_CMN_FSID, statfs's f_fsid) answers
+  // with one of the mounts below.
+  if (!out || cap == 0 || ino <= 2) return false;
+  if (!mount_point(fsid)) return false;
+
+  auto try_root = [&](const char* r, int start_depth, int* budget,
+                      const char* const* skip, size_t n_skip) -> bool {
+    char h[path::kMax];
+    if (path::resolve(r, true, h) != 0) return false;
+    struct stat st;
+    if (lstat(h, &st) == 0 && volume_dev(h) == fsid && static_cast<uint64_t>(st.st_ino) == ino) {
+      record_inode_path(fsid, st.st_ino, r);
+      int n = snprintf(out, cap, "%s", r);
+      return n > 0 && static_cast<size_t>(n) < cap;
+    }
+    return find_inode_at(h, r, fsid, ino, out, cap, start_depth, budget, skip, n_skip);
+  };
+
+  // Prioritize app group and app data containers with dedicated, bounded budgets so
+  // neither a crowded Library/Media tree nor one large container can starve another
+  // container or the original fallback roots. Start each at its real depth below
+  // /private/var/mobile (3) so deep caches beyond the base depth limit cannot consume
+  // its budget, and only skip a priority subtree during the base walk if it finished
+  // within its budget.
+  static const char* const kPriorityRoots[] = {
+      "/private/var/mobile/Containers/Shared/AppGroup",
+      "/private/var/mobile/Containers/Data/Application",
+  };
+  constexpr int kPriorityDepth = 3;
+  constexpr int kPriorityBudget = 2048;
+  const char* completed[sizeof kPriorityRoots / sizeof kPriorityRoots[0]];
+  size_t n_completed = 0;
+  for (const char* r : kPriorityRoots) {
+    int budget = kPriorityBudget;
+    if (try_root(r, kPriorityDepth, &budget, nullptr, 0)) return true;
+    if (budget > 0) completed[n_completed++] = r;
+  }
+
   // The places a caller's own files are: an app's containers, the user's folder. (Not
-  // /System, whose files no one replaces.)
+  // /System, whose files no one replaces.) Keep the full original 4096-entry budget.
   static const char* const kRoots[] = {"/private/var/mobile", "/private/var/containers",
                                        "/private/var/db", "/private/var/tmp", "/private/tmp"};
   int budget = 4096;  // entries looked at, so that a miss is not a stall
   for (const char* r : kRoots) {
-    char h[path::kMax];
-    if (path::resolve(r, true, h) != 0) continue;
-    if (find_inode_at(h, r, fsid, ino, out, cap, 0, &budget)) return true;
+    if (try_root(r, 0, &budget, completed, n_completed)) return true;
     if (budget <= 0) break;
   }
   return false;
@@ -981,193 +1084,41 @@ const char* mount_point(int32_t fsid) {
   return nullptr;
 }
 
-bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
-  if (ino <= 2) return false;
-  uint64_t k = ino_key(fsid, ino);
-  const InoCacheSlot& s = g_ino_cache[k % kInoCacheSize];
+bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  if (!g_ino_cache || !out || cap == 0 || ino <= 2) return false;
+  const LocalInoSlot& s = g_local_ino_cache[local_ino_slot(fsid, ino)];
   uint32_t v1 = s.seq.load(std::memory_order_acquire);
-  if ((v1 & 1) || s.key != k) return false;
-  char tmp[sizeof(InoCacheSlot::path)];
-  memcpy(tmp, s.path, sizeof tmp);
+  if (v1 & 1) return false;
+  InoPath obj, lst;
+  memcpy(&obj, &s.object, sizeof obj);
+  memcpy(&lst, &s.listed, sizeof lst);
   std::atomic_thread_fence(std::memory_order_acquire);
   if (s.seq.load(std::memory_order_relaxed) != v1) return false;
-  size_t len = strnlen(tmp, sizeof tmp - 1);
+  const InoPath& entry = obj.matches(fsid, ino) ? obj : lst;
+  if (!entry.matches(fsid, ino)) return false;
+  size_t len = strnlen(entry.path, sizeof entry.path - 1);
   if (len == 0 || len + 1 > cap) return false;
-  memcpy(out, tmp, len + 1);
+  memcpy(out, entry.path, len + 1);
   return true;
 }
 
-// ---- inode to path (fsgetpath) --------------------------------------------------------
-//
-// fsgetpath answers with the path of a file object id, and a caller that has an inode but
-// no path (Foundation, before it replaces a file atomically) asks for one it has just
-// looked up. XNU reads it from the volume's catalog; here the ids seen by getattrlist are
-// remembered, and a miss walks the volume, so that an id from a directory listing made by
-// another process still resolves. Without this the answer was ENOENT, "no such file or
-// directory", from a rename, a copy or a delete that had a valid file handle.
-//
-// The table is in the shared arena, not in the process: the ids a list is built from are
-// packed by the provider's process (fileproviderd) and then named by the app's (Files), and
-// a table of one process's own leaves the other to walk the volume for every id. That walk
-// is what made a delete, a copy or a compress fail as "file not found" while the file was
-// right there in the list.
-//
-// The table is a hash of the id, not a ring scanned in full: a directory listing fills it with
-// every entry it packs, and a ring of eight thousand entries answered a lookup by reading all
-// of them twice, once per packed entry of the next listing. Each slot carries its own version,
-// so a reader takes no lock at all and two processes writing never wait for each other (the
-// one ring's shared futex was taken once per listed entry, which is what made a folder of the
-// Files app slow to open). What a writer does is a compare-and-swap of the slot's version, a
-// copy, and a second store; a reader that meets a slot mid-write moves to the next one.
-namespace {
-struct InodePath {
-  std::atomic<uint32_t> seq;  // even = stable, odd = being written
-  std::atomic<uint64_t> ino;
-  std::atomic<int32_t> fsid;
-  char path[192];
-};
-constexpr int kInodePaths = 16384;  // power of two: the hash's low bits name the slot
-constexpr int kInodeProbe = 8;      // slots looked at before a full table overwrites one
-struct InodeTable {
-  InodePath slot[kInodePaths];
-};
-InodeTable* g_inodes;
-
-// The id alone decides the slot, so that a lookup that knows only the id (a caller whose fsid
-// names no mount) finds the entry a listing made with the volume it knew.
-uint32_t inode_hash(uint64_t ino) {
-  return static_cast<uint32_t>((ino ^ (ino >> 32)) * 0x9e3779b97f4a7c15ull >> 40);
-}
-}  // namespace
-
-// Called once, before the first fork, so that every process shares the one table.
-void init_inode_table() { g_inodes = shm::make<InodeTable>(); }
-
-void remember_inode(const char* guest_path, int32_t fsid, uint64_t ino) {
-  if (!g_inodes || !guest_path || !guest_path[0] || ino <= 2) return;
-  const size_t len = strlen(guest_path);
-  if (len >= sizeof g_inodes->slot[0].path) return;
-  const uint32_t h = inode_hash(ino);
-  for (int k = 0; k <= kInodeProbe; ++k) {
-    InodePath& s = g_inodes->slot[(h + k) & (kInodePaths - 1)];
-    uint32_t v = s.seq.load(std::memory_order_relaxed);
-    if (v & 1) continue;  // another process is writing this one
-    const uint64_t held = s.ino.load(std::memory_order_relaxed);
-    if (held != 0 && (held != ino || s.fsid.load(std::memory_order_relaxed) != fsid)) continue;
-    if (held == ino && !memcmp(s.path, guest_path, len + 1)) return;  // the answer it holds
-    if (!s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) continue;
-    s.ino.store(ino, std::memory_order_relaxed);
-    s.fsid.store(fsid, std::memory_order_relaxed);
-    memcpy(s.path, guest_path, len + 1);
-    s.seq.store(v + 2, std::memory_order_release);
-    return;
-  }
-  // Every slot of the window is taken by another id: the first one is overwritten, so that a
-  // table that has filled still answers the ids being listed now.
-  InodePath& s = g_inodes->slot[h & (kInodePaths - 1)];
-  uint32_t v = s.seq.load(std::memory_order_relaxed);
-  while (v & 1) v = s.seq.load(std::memory_order_relaxed);
-  if (!s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) return;
-  s.ino.store(ino, std::memory_order_relaxed);
-  s.fsid.store(fsid, std::memory_order_relaxed);
-  memcpy(s.path, guest_path, len + 1);
-  s.seq.store(v + 2, std::memory_order_release);
-}
-
-// The path of the id, copied out (a caller cannot hold a slot against a writer), preferring
-// the entry that names the volume the caller asked about. The second pass takes the id alone,
-// which is what a caller whose fsid names no mount needs: APFS reports a per-volume number,
-// and a caller that took its number from an older call has one that names nothing here.
-bool lookup_inode(int32_t fsid, uint64_t ino, char* out, size_t cap) {
-  if (!g_inodes || ino <= 2) return false;
-  const uint32_t h = inode_hash(ino);
-  for (int pass = 0; pass < 2; ++pass) {
-    for (int k = 0; k <= kInodeProbe; ++k) {
-      const InodePath& s = g_inodes->slot[(h + k) & (kInodePaths - 1)];
-      const uint32_t v1 = s.seq.load(std::memory_order_acquire);
-      if ((v1 & 1) || s.ino.load(std::memory_order_relaxed) != ino) continue;
-      const int32_t held = s.fsid.load(std::memory_order_relaxed);
-      if (pass == 0 && held != fsid) continue;
-      char tmp[sizeof s.path];
-      memcpy(tmp, s.path, sizeof tmp);
-      std::atomic_thread_fence(std::memory_order_acquire);
-      if (s.seq.load(std::memory_order_relaxed) != v1) continue;
-      const size_t len = strnlen(tmp, sizeof tmp - 1);
-      if (len == 0 || len + 1 > cap) continue;
-      memcpy(out, tmp, len + 1);
-      return true;
+bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  if (!g_ino_cache || !out || cap == 0 || ino <= 2) return false;
+  {
+    size_t slot = ino_slot(fsid, ino);
+    shm::Hold h(g_ino_cache->stripes[slot % kInoCacheStripes].lock);
+    const InoCacheSlot& s = g_ino_cache->slots[slot];
+    const InoPath& entry = s.object.matches(fsid, ino) ? s.object : s.listed;
+    if (entry.matches(fsid, ino)) {
+      size_t len = strnlen(entry.path, sizeof entry.path - 1);
+      if (len > 0 && len + 1 <= cap) {
+        memcpy(out, entry.path, len + 1);
+        return true;
+      }
+      return false;
     }
   }
-  return false;
-}
-
-// Walks the volume for the id: breadth first from its mount point, down to a depth that
-// holds the Files app's own trees. The ids of directories come from the host, so a file
-// the guest made through a path it knew is found the same way a listing would find it.
-bool scan_for_inode(int32_t fsid, uint64_t ino, char* out, size_t out_size) {
-  // An id whose fsid is not one of the guest's (the raw host device number an unfixed stat
-  // reported, a snapshot's, a copied volume's) still names one object: the whole root is
-  // searched, and the inode numbers of the host make the match unambiguous.
-  const char* top = mount_point(fsid);
-  if (!top) top = "/";
-  struct Level {
-    char path[192];
-  };
-  static thread_local Level queue[512];  // a trap on another thread scans its own
-  size_t head = 0, tail = 0;
-  snprintf(queue[tail].path, sizeof queue[tail].path, "%s", *top ? top : "/");
-  ++tail;
-  int visited = 0;
-  // Files' own trees hold more than the old 4096 objects, and a missed walk is an operation
-  // that fails as "file not found": the walk goes deeper into the volume before giving up.
-  while (head < tail && visited < 32768) {
-    char guest[192];
-    memcpy(guest, queue[head].path, sizeof guest);
-    ++head;
-    char host[path::kMax];
-    if (path::resolve(guest, true, host) != 0) continue;
-    struct stat st;
-    if (lstat(host, &st) != 0) continue;
-    ++visited;
-    if (st.st_ino == ino) {
-      snprintf(out, out_size, "%s", guest);
-      return true;
-    }
-    if (!S_ISDIR(st.st_mode) || tail >= sizeof queue / sizeof queue[0]) continue;
-    DIR* dir = opendir(host);
-    if (!dir) continue;
-    while (dirent* de = readdir(dir)) {
-      if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
-      if (tail >= sizeof queue / sizeof queue[0]) break;
-      int n = snprintf(queue[tail].path, sizeof queue[tail].path, "%s%s%s", guest,
-                       strcmp(guest, "/") ? "/" : "", de->d_name);
-      if (n > 0 && n < static_cast<int>(sizeof queue[tail].path)) ++tail;
-    }
-    closedir(dir);
-  }
-  return false;
-}
-
-// The path the shared table holds for the id, when the file it names is still that file: the
-// entry outlives a rename and a delete, and a path that no longer holds the id would be
-// answered for a file that is not there (open(2) of it fails, or opens the wrong one).
-bool fsgetpath_known(int32_t fsid, uint64_t ino, char* out, size_t out_size) {
-  char guest[192];
-  if (!lookup_inode(fsid, ino, guest, sizeof guest)) return false;
-  char host[path::kMax];
-  struct stat st;
-  if (path::resolve(guest, false, host) != 0 || lstat(host, &st) != 0) return false;
-  if (static_cast<uint64_t>(st.st_ino) != ino) return false;
-  snprintf(out, out_size, "%s", guest);
-  return true;
-}
-
-bool fsgetpath_for(int32_t fsid, uint64_t ino, char* out, size_t out_size) {
-  if (fsgetpath_known(fsid, ino, out, out_size)) return true;
-  if (!find_inode_path(fsid, ino, out, out_size) && !scan_for_inode(fsid, ino, out, out_size))
-    return false;
-  remember_inode(out, fsid, ino);
-  return true;
+  return lookup_local_inode_path(fsid, ino, out, cap);
 }
 
 int32_t volume_dev(const char* host_path) {
@@ -1327,6 +1278,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_rmdir:
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = host(rmdir(hp));
       return true;
@@ -1334,6 +1286,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_unlinkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & d::AT_REMOVEDIR_);
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = host(rmd ? rmdir(hp) : path::unlink_file(hp));
@@ -1346,12 +1299,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_rename: case B_renameat: case B_renameatx_np: {
       bool isat = n != B_rename;
       int64_t fd1 = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, fd2 = isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_;
-      if ((e = at(fd1, a[isat ? 1 : 0], false, hp)) || (e = at(fd2, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
-      if (d::is_macos_sealed_host_path(hp) || d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       uint32_t fl = n == B_renameatx_np ? static_cast<uint32_t>(a[4]) : 0;
+      // RENAME_NOFOLLOW_ANY 0x10, as FSOPT_NOFOLLOW_ANY answers above: the resolver stops at
+      // the first link in the middle of either path.
+      const bool no_links = (fl & 0x10) != 0;
+      if ((e = at(fd1, a[isat ? 1 : 0], false, hp, nullptr, nullptr, no_links)) ||
+          (e = at(fd2, a[isat ? 3 : 1], false, hp2, nullptr, nullptr, no_links))) { *out = Sys::fail(e); return true; }
+      if (d::is_macos_sealed_host_path(hp) || d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
+      if ((e = d::app_bundle_denies_rename(hp, hp2, proc::cred().euid, proc::cred().egid))) { *out = Sys::fail(e); return true; }
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
-      if (fl & ~0x6u) ILOG(kMissing, "renameatx_np flags %#x", fl);
+      if (fl & ~(0x6u | 0x10u)) ILOG(kMissing, "renameatx_np flags %#x", fl);
       *out = host(lf ? syscall(SYS_renameat2, AT_FDCWD, hp, AT_FDCWD, hp2, lf) : rename(hp, hp2));
       return true;
     }
@@ -1452,10 +1410,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_utimes: case B_futimes: {
       struct timeval tv[2], *tp = nullptr;
       if (a[1]) {
-        int64_t v[4];
-        memcpy(v, gp<uint8_t>(a[1]), 32);
-        tv[0] = {v[0], static_cast<suseconds_t>(v[1])};
-        tv[1] = {v[2], static_cast<suseconds_t>(v[3])};
+        // Darwin struct timeval has 64-bit tv_sec and 32-bit tv_usec followed by 4 bytes of padding.
+        struct { int64_t sec; int32_t usec; int32_t pad; } dtv[2];
+        memcpy(dtv, gp<uint8_t>(a[1]), sizeof dtv);
+        tv[0] = {dtv[0].sec, dtv[0].usec};
+        tv[1] = {dtv[1].sec, dtv[1].usec};
         tp = tv;
       }
       if (n == B_futimes) {
@@ -1510,11 +1469,15 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     case B_sync: *out = Sys::ok(); return true;
     case B_chdir:
-      *out = (e = path::chdir(gstr(a[0]))) ? Sys::fail(e) : Sys::ok();
+      e = path::chdir(gstr(a[0]));
+      if (!e) proc::set_cwd(path::process_cwd());
+      *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     case B_fchdir:
       if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
-      *out = (e = path::chdir(gpath)) ? Sys::fail(e) : Sys::ok();
+      e = path::chdir(gpath);
+      if (!e) proc::set_cwd(path::process_cwd());
+      *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     // The calling thread's own working directory; fd -1 gives it the process's again.
     case B___pthread_chdir:
@@ -1776,21 +1739,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (m == MAP_FAILED) { *out = Sys::fail(d::EINVAL_); return true; }
       auto* w = static_cast<std::atomic<uint32_t>*>(m);
       if (n == B_sem_post) {
-        w->fetch_add(1);
-        shm::wake_all(w);
+        sem::post(w);
         *out = Sys::ok();
+      } else if (n == B_sem_trywait) {
+        int e = sem::trywait(w);
+        *out = e ? Sys::fail(e) : Sys::ok();
       } else {
-        while (true) {
-          uint32_t v = w->load();
-          if (v > 0) {
-            if (w->compare_exchange_weak(v, v - 1)) { *out = Sys::ok(); break; }
-          } else if (n == B_sem_trywait) {
-            *out = Sys::fail(d::EAGAIN_);
-            break;
-          } else {
-            shm::wait(w, 0, -1);
-          }
-        }
+        sem::wait(w);
+        *out = Sys::ok();
       }
       munmap(m, 4096);
       return true;
@@ -1826,7 +1782,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           uint64_t left = a[3] - used;
           alignas(8) uint8_t rec[8192];
           Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
-                                 1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
+                                 1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false,
+                                 /*listed=*/true);
           uint32_t len = 0;
           memcpy(&len, rec, 4);
           // Records are 8-byte aligned and their length includes the padding (fts walks
@@ -2055,35 +2012,24 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_getpgid: case B_getpgrp: *out = Sys::ok(proc::kProcessGroup); return true;
     case B_setuid: case B_seteuid: case B_setgid: case B_setegid:
     case B_setreuid: case B_setregid: {
-      // XNU's rules: the superuser sets any id (setuid/setgid set all three); others
-      // only switch between their real and saved ids.
+      // XNU's rules (cred.h): the superuser sets any id (setuid/setgid set all three);
+      // another process only moves between the ids it has, and setreuid/setregid make the
+      // saved id the new effective one when neither id asked for is it.
       proc::Cred& cr = proc::cred();
       bool gid = n == B_setgid || n == B_setegid || n == B_setregid;
-      uint32_t& r = gid ? cr.rgid : cr.ruid;
-      uint32_t& e = gid ? cr.egid : cr.euid;
-      uint32_t& sv = gid ? cr.svgid : cr.svuid;
-      bool root = cr.euid == 0;
-      auto allowed = [&](uint32_t v) { return root || v == r || v == sv; };
-      uint32_t v = static_cast<uint32_t>(a[0]);
-      if (n == B_setreuid || n == B_setregid) {
-        uint32_t nr = static_cast<uint32_t>(a[0]), ne = static_cast<uint32_t>(a[1]);
-        if ((nr != 0xffffffffu && !allowed(nr)) || (ne != 0xffffffffu && !allowed(ne))) {
-          *out = Sys::fail(d::EPERM_);
-          return true;
-        }
-        if (nr != 0xffffffffu) r = nr;
-        if (ne != 0xffffffffu) e = ne;
-        if (nr != 0xffffffffu || (ne != 0xffffffffu && ne != r)) sv = e;
-      } else if (!allowed(v)) {
+      cred::Ids ids{gid ? cr.rgid : cr.ruid, gid ? cr.egid : cr.euid,
+                    gid ? cr.svgid : cr.svuid};
+      cred::Which which = cred::kSet;
+      if (n == B_seteuid || n == B_setegid) which = cred::kSetEffective;
+      else if (n == B_setreuid || n == B_setregid) which = cred::kSetBoth;
+      if (!cred::set_ids(ids, which, static_cast<uint32_t>(a[0]),
+                         static_cast<uint32_t>(a[1]), cr.euid == 0)) {
         *out = Sys::fail(d::EPERM_);
         return true;
-      } else if (n == B_seteuid || n == B_setegid) {
-        e = v;
-      } else if (root) {
-        r = e = sv = v;
-      } else {
-        e = v;
       }
+      (gid ? cr.rgid : cr.ruid) = ids.real;
+      (gid ? cr.egid : cr.euid) = ids.eff;
+      (gid ? cr.svgid : cr.svuid) = ids.saved;
       ILOG(kTrap, "  cred uid %u/%u/%u gid %u/%u/%u", cr.ruid, cr.euid, cr.svuid, cr.rgid, cr.egid, cr.svgid);
       *out = Sys::ok();
       return true;
@@ -2115,7 +2061,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok();
       return true;
     case B_getpriority: *out = Sys::ok(0); return true;
-    case B_setpriority: *out = Sys::ok(); return true;
+    case B_setpriority:
+      // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state,
+      // as the host's niceness (threads.h). Anything else is accepted and does nothing.
+      if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
+      *out = Sys::ok();
+      return true;
     case B_mount: case B_unmount: case B_fmount: case B_funmount:
       if (n == B_mount || n == B_unmount)
         ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
