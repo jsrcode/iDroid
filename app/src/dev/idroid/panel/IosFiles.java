@@ -2,27 +2,41 @@
 
 package dev.idroid.panel;
 
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.graphics.Point;
 import android.net.Uri;
+import android.os.Build;
 import android.os.CancellationSignal;
+import android.os.Environment;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.DocumentsContract.Root;
 import android.provider.DocumentsProvider;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.util.Log;
 import android.webkit.MimeTypeMap;
 
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * iOS's files in Android's: the folders of the root that hold what the iPhone's user keeps,
@@ -411,4 +425,255 @@ public final class IosFiles extends DocumentsProvider {
         Uri uri = DocumentsContract.buildChildDocumentsUri(AUTHORITY, parentId);
         c.getContentResolver().notifyChange(uri, null, false);
     }
+
+    // ---- What the rest of the app uses: the transfer screen and the iOS storage volume ----
+
+    /** The iOS file system's root: the same tree the guest sees as "/". */
+    static File root(Context c) {
+        return new File(Kernel.home(c), "root");
+    }
+
+    /** The Files app's On My iPhone folder of the device the app is now, or null. */
+    static File filesApp(Context c) {
+        return localStorage(c);
+    }
+
+    /** One app's folder of "On My iPhone": the app container's own Documents directory. */
+    static final class AppFolder {
+        final String name;      // what the app calls itself, which is what Files shows
+        final File documents;
+        AppFolder(String name, File documents) { this.name = name; this.documents = documents; }
+    }
+
+    /**
+     * The app folders "On My iPhone" shows beside the shared storage.
+     *
+     * An app's own Documents is in that app's data container, not in File Provider Storage, so
+     * the shared storage has no entry for it; Files adds the folder of each app that opens its
+     * documents in place, named as that app names itself. What decides it is the app's own
+     * Info.plist, in its bundle container (/private/var/containers/Bundle/Application/<UUID>/
+     * <name>.app): UIFileSharingEnabled or LSSupportsOpeningDocumentsInPlace is what Files reads
+     * to list the folder at all. An app that sets neither, or whose bundle cannot be read, is
+     * left out: listing every container would put folders there that iOS's Files has not.
+     */
+    static List<AppFolder> appFolders(Context c) {
+        List<AppFolder> found = new ArrayList<>();
+        File apps = new File(root(c), "private/var/mobile/Containers/Data/Application");
+        File[] containers = apps.listFiles();
+        if (containers == null) return found;
+        Map<String, File> bundles = bundles(c);
+        for (File container : containers) {
+            File documents = new File(container, "Documents");
+            if (!documents.isDirectory()) continue;
+            String id = identifier(new File(container, METADATA));
+            if (id == null) continue;
+            File bundle = bundles.get(id);
+            if (bundle == null) continue;
+            Map<String, Object> info = Plist.dictionary(new File(bundle, "Info.plist"));
+            if (!Plist.bool(info, "UIFileSharingEnabled")
+                    && !Plist.bool(info, "LSSupportsOpeningDocumentsInPlace")) continue;
+            // The app's own name, as Files shows it. A bundle that has none is left out rather
+            // than shown by its identifier, which is not a name iOS ever puts there.
+            String name = Plist.string(info, "CFBundleDisplayName");
+            if (name == null) name = Plist.string(info, "CFBundleName");
+            if (name == null) continue;
+            found.add(new AppFolder(name, documents));
+        }
+        found.sort((x, y) -> x.name.compareToIgnoreCase(y.name));
+        return found;
+    }
+
+    /** Every installed app's bundle by bundle id: /private/var/containers/Bundle/Application. */
+    private static Map<String, File> bundles(Context c) {
+        Map<String, File> byId = new HashMap<>();
+        File[] containers = new File(root(c), "private/var/containers/Bundle/Application").listFiles();
+        if (containers == null) return byId;
+        for (File container : containers) {
+            File[] items = container.listFiles();
+            if (items == null) continue;
+            for (File app : items) {
+                if (!app.getName().endsWith(".app") || !app.isDirectory()) continue;
+                String id = Plist.string(Plist.dictionary(new File(app, "Info.plist")), "CFBundleIdentifier");
+                if (id != null) byId.put(id, app);
+            }
+        }
+        return byId;
+    }
+
+    /**
+     * The name a container's metadata plist gives it, or null.
+     *
+     * A container manager writes it as MCMMetadataIdentifier; the firmware's own plists are
+     * binary and this app's are XML, and both are read. A plist whose key cannot be read is
+     * left to the byte scan below, which finds the name by its shape.
+     */
+    private static String identifier(File plist) {
+        String id = Plist.string(Plist.dictionary(plist), "MCMMetadataIdentifier");
+        return id != null ? id : scanner(plist);
+    }
+
+    /**
+     * The bundle id a plist names in its bytes, or null.
+     *
+     * The identifier is read as the first reverse-domain name in it that is not the container
+     * manager's own - the app's, and the only one there of that shape.
+     */
+    private static String scanner(File plist) {
+        if (!plist.isFile()) return null;
+        byte[] bytes = new byte[(int) Math.min(plist.length(), 8192)];
+        int n = 0;
+        try (java.io.InputStream in = new java.io.FileInputStream(plist)) {
+            while (n < bytes.length) {
+                int r = in.read(bytes, n, bytes.length - n);
+                if (r < 0) break;
+                n += r;
+            }
+        } catch (java.io.IOException e) {
+            Log.w(TAG, "cannot read " + plist, e);
+            return null;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("[A-Za-z][A-Za-z0-9-]*(?:\\.[A-Za-z0-9-]+){2,}")
+                .matcher(new String(bytes, 0, n, java.nio.charset.StandardCharsets.ISO_8859_1));
+        String apple = null;
+        while (m.find()) {
+            String s = m.group();
+            if (s.startsWith("com.apple.mobile_container_manager")) continue;
+            if (!s.startsWith("com.apple.")) return s;
+            if (apple == null) apple = s;
+        }
+        return apple;
+    }
+
+    /**
+     * The host file a guest path names. The path is resolved through the links in the root (the
+     * firmware's /var -> private/var) and refused where it would leave the root.
+     */
+    static File resolve(Context c, String guestPath) {
+        File root = root(c);
+        String path = guestPath == null || guestPath.isEmpty() ? "/" : guestPath;
+        File f = new File(root, path.startsWith("/") ? path.substring(1) : path);
+        try {
+            String base = root.getCanonicalPath();
+            String full = f.getCanonicalPath();
+            if (!full.equals(base) && !full.startsWith(base + File.separator)) return null;
+            return new File(full);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** The guest path of a file of the root, or null where it is not one. */
+    static String guestPath(Context c, File f) {
+        try {
+            String base = root(c).getCanonicalPath();
+            String full = f.getCanonicalPath();
+            if (full.equals(base)) return "/";
+            if (!full.startsWith(base + File.separator)) return null;
+            return full.substring(base.length());
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** The name a content provider gives a file, or null. */
+    static String name(Context c, Uri u) {
+        if ("file".equals(u.getScheme())) return u.getLastPathSegment();
+        try (Cursor cur = c.getContentResolver().query(u, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cur != null && cur.moveToFirst() && !cur.isNull(0)) return cur.getString(0);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "no name for " + u, e);
+        }
+        String last = u.getLastPathSegment();
+        return last == null ? null : new File(last).getName();
+    }
+
+    /**
+     * Copies what a content Uri names into the iOS directory, as NAME, and returns the file.
+     * The bytes go to NAME.part first, which iOS's own listings never take for a file.
+     */
+    static File put(Context c, Uri u, File dir) throws IOException {
+        return put(c, u, dir, name(c, u));
+    }
+
+    /** As above, under the name the caller knows it by (a picked folder's own listing). */
+    static File put(Context c, Uri u, File dir, String name) throws IOException {
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot make " + dir);
+        // The bytes arrive in a file of their own (TransferNames.part): Android makes its
+        // name, so two copies of one name at once never share it, and its dot keeps it out
+        // of what the list shows. The name the file will have is taken by making it
+        // (TransferNames.reserve), so a copy that finishes at the same moment cannot take
+        // the same one: an earlier transfer is never overwritten.
+        File part = TransferNames.part(dir);
+        File to = null;
+        try {
+            try (InputStream in = c.getContentResolver().openInputStream(u)) {
+                if (in == null) throw new IOException("no stream for " + u);
+                try (OutputStream out = new FileOutputStream(part)) {
+                    byte[] buf = new byte[1 << 16];
+                    for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                }
+            }
+            to = TransferNames.reserve(dir, TransferNames.safe(name));
+            if (!part.renameTo(to)) throw new IOException("cannot rename " + part);
+        } catch (IOException | RuntimeException e) {
+            part.delete();  // no half file, and no temporary one left behind
+            if (to != null) to.delete();  // nor a name taken for a file that never arrived
+            throw e;
+        }
+        to.setReadable(true, false);
+        to.setWritable(true, false);
+        return to;
+    }
+
+    /**
+     * Copies an iOS file into Android's Downloads/iDroid under `into` (a folder below that,
+     * or null for the top), returning the Uri it is at: a MediaStore download, which needs no
+     * storage permission. (iDroid needs a 5.13 kernel, so the versions before Android 10 are
+     * not ones it runs on.) The folder named is made by MediaStore as part of the insert.
+     */
+    static Uri pull(Context c, File f, String into, String name) throws IOException {
+        if (Build.VERSION.SDK_INT < 29) throw new IOException("Android 10 or later");
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.Downloads.DISPLAY_NAME, name != null ? name : f.getName());
+        v.put(MediaStore.Downloads.MIME_TYPE, mime(f));
+        v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/iDroid"
+                + (into == null || into.isEmpty() ? "" : "/" + into));
+        // Pending until the bytes are all there: a copy this app is killed in the middle of
+        // stays a pending item, which nothing lists and MediaStore collects, rather than half
+        // a file with the name the user asked for. It is the same rule that keeps a copy
+        // still arriving out of an export (`.part`), kept where Android can enforce it.
+        v.put(MediaStore.Downloads.IS_PENDING, 1);
+        ContentResolver cr = c.getContentResolver();
+        Uri target = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+        if (target == null) throw new IOException("MediaStore refused " + f.getName());
+        try (InputStream in = new BufferedInputStream(new FileInputStream(f));
+             OutputStream out = cr.openOutputStream(target)) {
+            if (out == null) throw new IOException("no stream for " + target);
+            byte[] buf = new byte[1 << 16];
+            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            if (cr.update(target, done, null, null) != 1) throw new IOException("cannot publish " + target);
+        } catch (IOException | RuntimeException e) {
+            cr.delete(target, null, null);
+            throw e;
+        }
+        return target;
+    }
+
+    /** A name no other file in the directory has, for a new file of that name. */
+    static File free(File dir, String name) {
+        File f = new File(dir, name);
+        if (!f.exists()) return f;
+        String base = name, ext = "";
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) { base = name.substring(0, dot); ext = name.substring(dot); }
+        for (int i = 2; i < 1000; ++i) {
+            f = new File(dir, base + " " + i + ext);
+            if (!f.exists()) return f;
+        }
+        return new File(dir, base + " " + System.currentTimeMillis() + ext);
+    }
+
 }
